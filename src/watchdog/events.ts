@@ -11,6 +11,7 @@ export const WATCHDOG_EVENT_TYPES = [
   "watchdog.alert_acknowledged",
   "watchdog.intervention_skipped",
   "watchdog.deadman",
+  "watchdog.recovered",
   "watchdog.migration_failed",
   "watchdog.rebuild_mismatch",
   "run.handoff_created",
@@ -118,6 +119,12 @@ export const WATCHDOG_EVENT_REGISTRY: Record<WatchdogEventType, ReturnType<typeo
       workspaceId: z.string().max(200),
       lastTickAt: iso.nullable(),
       gapMs: z.number().int().min(0),
+    }),
+  ),
+  "watchdog.recovered": def(
+    z.strictObject({
+      workspaceId: z.string().max(200),
+      recoveredFrom: iso.nullable(),
     }),
   ),
   "watchdog.migration_failed": def(z.strictObject({ error: text })),

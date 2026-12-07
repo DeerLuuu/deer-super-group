@@ -4,7 +4,9 @@ import type { LlmSettings } from "../shared/types.js";
 import { defaultModelProfile, defaultProviderProfile } from "../shared/models.js";
 import {
   OpenAiClient,
+  classifyLlmHttpError,
   createLlmClient,
+  createLlmHttpError,
   fetchModelList,
   resolveApiKey,
   resolveBaseUrl,
@@ -214,5 +216,41 @@ describe("DeepSeek thinking mode", () => {
         expect(requestBody.max_tokens).toBe(100);
       },
     );
+  });
+});
+
+describe("provider HTTP error classification", () => {
+  it("maps 429 and quota-shaped bodies to retryable rate-limit/quota codes", () => {
+    expect(classifyLlmHttpError(429, JSON.stringify({ error: { message: "too many requests" } }))).toEqual({
+      code: "PROVIDER_RATE_LIMIT",
+      retryable: true,
+    });
+    expect(classifyLlmHttpError(429, "")).toEqual({
+      code: "PROVIDER_RATE_LIMIT",
+      retryable: true,
+    });
+    // GLM 5 小时限额：HTTP 429 + code 1308。
+    expect(
+      classifyLlmHttpError(
+        429,
+        JSON.stringify({ code: "1308", message: "已达到 5 小时的使用上限。您的限额将在 12:00 重置。" }),
+      ),
+    ).toEqual({ code: "PROVIDER_QUOTA", retryable: true });
+  });
+
+  it("does not retry auth failures and preserves the provider body in the message", () => {
+    const error = createLlmHttpError(401, JSON.stringify({ error: { message: "invalid key" } }));
+    expect((error as Error & { code?: string }).code).toBe("PROVIDER_AUTH");
+    expect((error as Error & { retryable?: boolean }).retryable).toBe(false);
+    expect(error.message).toContain("LLM 401");
+    expect(error.message).toContain("invalid key");
+    expect(classifyLlmHttpError(503, "")).toEqual({
+      code: "PROVIDER_UNAVAILABLE",
+      retryable: true,
+    });
+    expect(classifyLlmHttpError(400, "")).toEqual({
+      code: "PROVIDER_HTTP_ERROR",
+      retryable: false,
+    });
   });
 });

@@ -339,6 +339,17 @@ export class WatchdogStore {
       .run(nowIso, nowIso, workspaceId);
   }
 
+  /**
+   * 心跳恢复：清除 deadman 标记。
+   * deadman_at 只在 markDeadman 写入；若不清理，重启后健康面板会永久显示“心跳中断”。
+   */
+  clearDeadman(workspaceId: string): void {
+    this.ensureState(workspaceId);
+    this.db
+      .prepare("UPDATE watchdog_state SET deadman_at = NULL, updated_at = ? WHERE workspace_id = ?")
+      .run(this.nowIso(), workspaceId);
+  }
+
   setPausedBy(workspaceId: string, pausedBy: string | null): void {
     this.ensureState(workspaceId);
     this.db
@@ -446,6 +457,15 @@ export class WatchdogStore {
         "UPDATE watchdog_alerts SET status='resolved', resolved_at=? WHERE task_id=? AND status != 'resolved'",
       )
       .run(this.nowIso(), taskId);
+  }
+
+  /** 按 workspace + 告警类型批量恢复（deadman 告警没有 taskId，不能走 resolveAlertsForTask）。 */
+  resolveAlertsForWorkspaceKind(workspaceId: string, kind: WatchdogSignalKind): void {
+    this.db
+      .prepare(
+        "UPDATE watchdog_alerts SET status='resolved', resolved_at=?, actor=COALESCE(actor, 'watchdog') WHERE workspace_id=? AND kind=? AND status != 'resolved'",
+      )
+      .run(this.nowIso(), workspaceId, kind);
   }
 
   private toAlert(row: Row): WatchdogAlert {
