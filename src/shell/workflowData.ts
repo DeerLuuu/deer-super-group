@@ -71,6 +71,9 @@ function firstTask(tasks: readonly Task[], status: Task["status"]): Task | null 
 }
 
 function isReviewBlocked(task: Task): boolean {
+  // 内核 reviewTask(reject) 写的是 failed + failureKind=REVIEW_REJECTED；
+  // 旧实现只认 blocked+小写 review_rejected，导致拒绝后永远落到“失败/重试”。
+  if (/review[_-]?reject/i.test(task.failureKind ?? "")) return true;
   return (
     task.status === "blocked" &&
     (task.failureKind === "review_rejected" ||
@@ -233,8 +236,9 @@ export function deriveNeedsMe(input: NeedsMeInput): NeedsMeItem[] {
   }
 
   for (const task of input.tasks) {
-    if (task.status === "failed") add(taskItem(task, "failed"));
-    else if (isReviewBlocked(task)) add(taskItem(task, "review"));
+    // review 拒绝的真实形态是 failed+REVIEW_REJECTED，必须优先于 failed 归类。
+    if (isReviewBlocked(task)) add(taskItem(task, "review"));
+    else if (task.status === "failed") add(taskItem(task, "failed"));
     else if (task.status === "blocked") add(taskItem(task, "blocked"));
     else if (task.status === "review") add(taskItem(task, "review"));
   }

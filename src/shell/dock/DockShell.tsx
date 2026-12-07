@@ -48,6 +48,7 @@ import {
   effectiveMaxDockGroups,
 } from "./dockGroups";
 import { PanelHost } from "../panel/PanelHost";
+import { hasOpenModal } from "../../shared/modalStack";
 
 /**
  * t50 VSCode 风格 Dock 容器（dockview-react 8.9.0，按 docs/team/dock-layout-design.md）。
@@ -142,7 +143,8 @@ const DockShellLegacy = forwardRef<DockHandle, {
   initialPanelKey: PanelKey | null;
   onActivePanelChange: (key: PanelKey) => void;
   /** t237：计划草案面板被 X 关闭时通知 App 做 dirty 确认/恢复。 */
-  onPanelClose?: (key: PanelKey) => void;
+  /** 返回 false 表示取消关闭（v2 渲染器支持；legacy 由 App 重开面板兜底）。 */
+  onPanelClose?: (key: PanelKey) => boolean | void;
   onNotify?: (message: string) => void;
 }>(function DockShell(
   {
@@ -170,6 +172,9 @@ const DockShellLegacy = forwardRef<DockHandle, {
   groupLimitRef.current = effectiveMaxDockGroups(maxGroups);
   const suppressSaveUntilRef = useRef(0);
   const [panelCount, setPanelCount] = useState(0);
+  // 布局重建（断点切换/reset/工作区切换）会批量移除面板；这些不是用户关闭，
+  // 不能触发 planDraft 脏确认等 onPanelClose 副作用。
+  const programmaticRemovalRef = useRef(false);
 
   const onActivePanelChangeRef = useRef(onActivePanelChange);
   onActivePanelChangeRef.current = onActivePanelChange;
@@ -293,6 +298,15 @@ const DockShellLegacy = forwardRef<DockHandle, {
     const api = apiRef.current;
     if (!api) return;
     suppressSaveUntilRef.current = Date.now() + 500;
+    programmaticRemovalRef.current = true;
+    try {
+      rebuildInner(api, variant, activateKey);
+    } finally {
+      programmaticRemovalRef.current = false;
+    }
+  }
+
+  function rebuildInner(api: DockviewApi, variant: DockVariant, activateKey: PanelKey | null) {
     const wsId = workspaceIdRef.current;
     const store = loadStore(wsId);
     const saved = store?.variants[variant];
@@ -399,6 +413,7 @@ const DockShellLegacy = forwardRef<DockHandle, {
     api.onDidAddPanel(() => setPanelCount(api.panels.length));
     api.onDidRemovePanel((event) => {
       setPanelCount(api.panels.length);
+      if (programmaticRemovalRef.current) return;
       const panel = (event as { panel?: { id?: string } }).panel;
       if (panel?.id) onPanelCloseRef.current?.(panel.id as PanelKey);
     });
@@ -489,7 +504,12 @@ const DockShellLegacy = forwardRef<DockHandle, {
       if (!api) return;
       const active = api.activePanel?.id as PanelKey | undefined;
       suppressSaveUntilRef.current = Date.now() + 500;
-      buildDefaultLayout(api, variantRef.current, active ?? null, dockWidthRef.current);
+      programmaticRemovalRef.current = true;
+      try {
+        buildDefaultLayout(api, variantRef.current, active ?? null, dockWidthRef.current);
+      } finally {
+        programmaticRemovalRef.current = false;
+      }
       setPanelCount(api.panels.length);
       notify("已恢复默认布局");
     },
@@ -501,7 +521,12 @@ const DockShellLegacy = forwardRef<DockHandle, {
       if (!api) return;
       const active = api.activePanel?.id as PanelKey | undefined;
       suppressSaveUntilRef.current = Date.now() + 500;
-      buildDefaultLayout(api, variantRef.current, active ?? null, dockWidthRef.current);
+      programmaticRemovalRef.current = true;
+      try {
+        buildDefaultLayout(api, variantRef.current, active ?? null, dockWidthRef.current);
+      } finally {
+        programmaticRemovalRef.current = false;
+      }
       setPanelCount(api.panels.length);
       notify("已重置所有布局");
     },
@@ -571,6 +596,8 @@ const DockShellLegacy = forwardRef<DockHandle, {
   //   关闭当前面板：Ctrl+Alt+W（保持）。
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      // Modal 打开时全局快捷键必须让位（与 App Alt+1–6/Ctrl+K 同一门禁）。
+      if (hasOpenModal()) return;
       const handle = ref as React.RefObject<DockHandle | null>;
       // Ctrl+Alt+W：关闭当前面板（无 Shift）。
       if (event.ctrlKey && event.altKey && !event.shiftKey && !event.metaKey) {
@@ -672,7 +699,8 @@ export type DockShellProps = {
   maxGroups: number;
   initialPanelKey: PanelKey | null;
   onActivePanelChange: (key: PanelKey) => void;
-  onPanelClose?: (key: PanelKey) => void;
+  /** 返回 false 表示取消关闭（v2 渲染器支持；legacy 由 App 重开面板兜底）。 */
+  onPanelClose?: (key: PanelKey) => boolean | void;
   onNotify?: (message: string) => void;
 };
 

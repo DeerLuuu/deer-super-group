@@ -782,23 +782,29 @@ function BoardTab({
               {entry.refs.length ? ` · 引用 ${entry.refs.length}` : ""}
             </div>
             <div className="memory-card-actions">
-              <button
-                type="button"
-                className="ghost small"
-                aria-pressed={entry.pinned}
-                onClick={() => void onPin(entry, !entry.pinned)}
-              >
-                {entry.pinned ? "取消置顶" : "置顶"}
-              </button>
-              <button type="button" className="ghost small" onClick={() => onDialog({ kind: "verify", entry })}>
-                复核
-              </button>
-              <button type="button" className="ghost small" onClick={() => onDialog({ kind: "ttl", entry })}>
-                设置 TTL
-              </button>
-              <button type="button" className="ghost small" onClick={() => onDialog({ kind: "promote", entry })}>
-                提升为决策
-              </button>
+              {/* 归档条目只能从「归档审批」恢复；这些治理操作在服务端都会
+                  MEMORY_CONFLICT: entry is not active，UI 不应提供必然失败的入口。 */}
+              {entry.status === "active" ? (
+                <>
+                  <button
+                    type="button"
+                    className="ghost small"
+                    aria-pressed={entry.pinned}
+                    onClick={() => void onPin(entry, !entry.pinned)}
+                  >
+                    {entry.pinned ? "取消置顶" : "置顶"}
+                  </button>
+                  <button type="button" className="ghost small" onClick={() => onDialog({ kind: "verify", entry })}>
+                    复核
+                  </button>
+                  <button type="button" className="ghost small" onClick={() => onDialog({ kind: "ttl", entry })}>
+                    设置 TTL
+                  </button>
+                  <button type="button" className="ghost small" onClick={() => onDialog({ kind: "promote", entry })}>
+                    提升为决策
+                  </button>
+                </>
+              ) : null}
               {onStartPoll ? (
                 <button
                   type="button"

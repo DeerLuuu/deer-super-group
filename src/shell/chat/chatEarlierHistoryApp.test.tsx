@@ -191,6 +191,28 @@ describe("t477 real App server-only message append", () => {
         .filter((button: any) => Boolean(button.props["data-rail-turn"])).length;
       expect(nextTicks).toBeGreaterThan(initialTicks);
       expect(renderer.root.findAllByProps({ className: "chat-messages" })[0]!.props["data-scroll-preserve"]).toBe("0");
+
+      // t477b：两套游标解耦——turn 页先到底（200 条窗口）不得阻止消息侧继续分页。
+      // 300 条消息必须最终全部可达；旧实现只加载到第 120 条就把 hasMore 置 false。
+      for (let guard = 0; guard < 20; guard += 1) {
+        // 每次加载后视口被锚定在中间；真实用户需要回到顶部才能继续加载。
+        const chatNode = renderer.root.findAllByProps({ className: "chat-messages" })[0];
+        await act(async () => {
+          (chatNode.props.onScroll as (event: unknown) => void)({
+            currentTarget: { scrollTop: 0, scrollHeight: 2400, clientHeight: 500 },
+          });
+          for (let index = 0; index < 4; index += 1) await Promise.resolve();
+        });
+        const moreButton = renderer.root
+          .findAllByType("button")
+          .find((button: any) => textOf(button.children).includes("加载更早"));
+        if (!moreButton) break;
+        await act(async () => {
+          (moreButton.props.onClick as () => void)();
+          for (let index = 0; index < 16; index += 1) await Promise.resolve();
+        });
+      }
+      expect(rows()).toBe(150);
       await act(async () => {
         renderer.unmount();
         await Promise.resolve();

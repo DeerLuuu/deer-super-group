@@ -15,6 +15,7 @@ import { listGroups } from "./layoutModel";
 import DockTree from "./DockTree";
 import "./dockLayout.css";
 import type { DockHandle } from "./DockShell";
+import { hasOpenModal } from "../../shared/modalStack";
 
 type MoveDirection = "left" | "right" | "above" | "below";
 
@@ -66,7 +67,8 @@ export interface DockShellV2Props {
   maxGroups: number;
   initialPanelKey: PanelKey | null;
   onActivePanelChange: (key: PanelKey) => void;
-  onPanelClose?: (key: PanelKey) => void;
+  /** 返回 false 表示取消关闭（例如 planDraft dirty 确认被用户取消）。 */
+  onPanelClose?: (key: PanelKey) => boolean | void;
   onNotify?: (message: string) => void;
 }
 
@@ -111,8 +113,13 @@ const DockShellV2 = forwardRef<DockHandle, DockShellV2Props>(function DockShellV
 
   const onPanelCloseRef = useRef(onPanelClose);
   onPanelCloseRef.current = onPanelClose;
+  const onActivePanelChangeRef = useRef(onActivePanelChange);
+  onActivePanelChangeRef.current = onActivePanelChange;
   const onNotifyRef = useRef(onNotify);
   onNotifyRef.current = onNotify;
+  // 已上报给 App 的 active panel：只在“原面板被关闭/不再存在”时上报新的 active，
+  // 避免初始挂载或用户激活时重复写 hash。
+  const reportedPanelRef = useRef<PanelKey | null>(initialPanelKey);
   const layoutRef = useRef<DockLayout>(controller.layout);
   layoutRef.current = controller.layout;
 
@@ -167,6 +174,16 @@ const DockShellV2 = forwardRef<DockHandle, DockShellV2Props>(function DockShellV
       activePanelRef.current = panel;
       setActivePanel(panel);
     }
+    const reported = reportedPanelRef.current;
+    const allPanels = groups.flatMap((item) => item.panels);
+    if (panel && panel !== reported && reported && !allPanels.includes(reported)) {
+      // 关闭/断点切换导致原 active 消失：把新的 active 回传 App，
+      // 否则 activePanelKey、hash 与 rail 高亮会停在已关闭的面板。
+      reportedPanelRef.current = panel;
+      onActivePanelChangeRef.current(panel);
+    } else if (panel && panel !== reported) {
+      reportedPanelRef.current = panel;
+    }
   }, [controller.layout]);
 
   // 初始深链面板（不在布局时插入当前 active group 并激活——t52 IF-03）。
@@ -195,7 +212,8 @@ const DockShellV2 = forwardRef<DockHandle, DockShellV2Props>(function DockShellV
         onNotifyRef.current?.(`「${PANEL_DEFS[panel].title}」不可关闭`);
         return;
       }
-      onPanelCloseRef.current?.(panel);
+      const allowed = onPanelCloseRef.current?.(panel);
+      if (allowed === false) return;
       dispatch({ type: "close", panel });
     },
     [dispatch],
@@ -252,7 +270,8 @@ const DockShellV2 = forwardRef<DockHandle, DockShellV2Props>(function DockShellV
         return;
       }
       // t550/F2：onPanelClose 只在这里调用一次；DockGroup 不再重复调用。
-      onPanelCloseRef.current?.(active);
+      const allowed = onPanelCloseRef.current?.(active);
+      if (allowed === false) return;
       dispatch({ type: "close", panel: active });
     },
     resetLayout() {
@@ -320,6 +339,8 @@ const DockShellV2 = forwardRef<DockHandle, DockShellV2Props>(function DockShellV
   // 键盘：与 legacy 相同的 t56 改键。
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
+      // Modal 打开时全局快捷键必须让位（与 App Alt+1–6/Ctrl+K 同一门禁）。
+      if (hasOpenModal()) return;
       const handle = ref as React.RefObject<DockHandle | null>;
       if (event.ctrlKey && event.altKey && !event.shiftKey && !event.metaKey) {
         if (event.key === "w" || event.key === "W") {

@@ -27,6 +27,7 @@ function fixture(overrides: Partial<PanelDepsInput> = {}): PanelDepsInput {
     messages: [{ id: "m1", subject: "hello" }],
     selectedTask: null,
     selectedTaskId: null,
+    memberEditTarget: null,
     trace: [],
     busy: false,
     taskStatusFilter: "all",
@@ -69,6 +70,7 @@ function fixture(overrides: Partial<PanelDepsInput> = {}): PanelDepsInput {
     workspaceOverview: null,
     context: null,
     selectedMessageId: null,
+    mailboxReadIds: null,
     selectedBoard: null,
     pollIntent: null,
     watchdogSnapshot: null,
@@ -235,6 +237,36 @@ describe("t265 R2 PanelHost + t270 real panelDepsByKey", () => {
       );
     });
     expect(counts).toEqual({ team: 2, chat: 1, context: 1, watchdog: 1 });
+    await act(async () => {
+      renderer.unmount();
+    });
+  });
+
+  it("memberEditTarget and mailboxReadIds bump only their own panels", async () => {
+    const { counts, renderRef } = countRef();
+    const base = fixture();
+    const keys: PanelKey[] = ["team", "mailbox", "chat", "context"];
+    const treeRef: { current?: ReturnType<typeof create> } = {};
+    await act(async () => {
+      treeRef.current = create(mountedTree(renderRef, base, keys));
+    });
+    const renderer = treeRef.current;
+    if (!renderer) throw new Error("renderer not created");
+    expect(counts).toEqual({ team: 1, mailbox: 1, chat: 1, context: 1 });
+
+    // 任务详情「在团队中编辑成员」→ 只 bump team（autoEditMemberId 消费方）。
+    await act(async () => {
+      renderer.update(mountedTree(renderRef, { ...base, memberEditTarget: "a1" }, keys));
+    });
+    expect(counts).toEqual({ team: 2, mailbox: 1, chat: 1, context: 1 });
+
+    // 邮箱「全部标为已读」→ 只 bump mailbox（readIds 消费方）。
+    const readIds = new Set(["m1"]);
+    await act(async () => {
+      renderer.update(mountedTree(renderRef, { ...base, memberEditTarget: "a1", mailboxReadIds: readIds }, keys));
+    });
+    expect(counts).toEqual({ team: 2, mailbox: 2, chat: 1, context: 1 });
+
     await act(async () => {
       renderer.unmount();
     });

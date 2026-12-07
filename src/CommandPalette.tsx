@@ -107,6 +107,34 @@ export default function CommandPalette({
     onClose();
   }
 
+  // 焦点可能因点击分组标题/底部提示/空白而落到 body；此时 React 的
+  // onKeyDown 不再触发。Esc/Tab 必须在 document 捕获层兜底（与 Modal 一致）。
+  useEffect(() => {
+    if (typeof document === "undefined" || typeof document.addEventListener !== "function") {
+      return;
+    }
+    function onDocumentKeyDown(event: KeyboardEvent) {
+      if (!isTopModal(tokenRef.current)) return;
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        requestClose();
+        return;
+      }
+      const dialog = dialogRef.current;
+      if (
+        event.key === "Tab" &&
+        (!dialog || typeof dialog.contains !== "function" || !dialog.contains(document.activeElement))
+      ) {
+        event.preventDefault();
+        inputRef.current?.focus();
+      }
+    }
+    document.addEventListener("keydown", onDocumentKeyDown, true);
+    return () => document.removeEventListener("keydown", onDocumentKeyDown, true);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
   useEffect(() => {
     setActive(0);
   }, [query]);
@@ -303,7 +331,15 @@ export default function CommandPalette({
         role="dialog"
         aria-modal="true"
         aria-label="全局搜索与命令面板"
-        onMouseDown={(event) => event.stopPropagation()}
+        onMouseDown={(event) => {
+          event.stopPropagation();
+          // 点击非交互区域（分组标题/底部提示/空白）不应把输入框焦点交给 body。
+          const target = event.target as HTMLElement | null;
+          if (typeof target?.closest !== "function" || !target.closest("button, input, [tabindex]")) {
+            event.preventDefault();
+            inputRef.current?.focus();
+          }
+        }}
         onKeyDown={onDialogKeyDown}
       >
         <input

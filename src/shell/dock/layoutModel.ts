@@ -467,7 +467,23 @@ export function splitPanelInLayout(
     active: panel,
   };
   const replaced = replaceGroupWithSplit(next.root, group.id, newGroup, direction);
-  if (!replaced) return layout;
+  if (!replaced) {
+    // 只有一个组（root 就是 group）时键盘 split 必须能拆开：包一层 split。
+    if (next.root.kind === "group" && next.root.id === group.id) {
+      const axis: LayoutSplit["axis"] =
+        direction === "left" || direction === "right" ? "horizontal" : "vertical";
+      const before = direction === "left" || direction === "above";
+      next.root = {
+        kind: "split",
+        id: "split-root",
+        axis,
+        sizes: [0.5, 0.5],
+        children: before ? [newGroup, next.root] : [next.root, newGroup],
+      };
+      return normalizeLayout(next);
+    }
+    return layout;
+  }
   return normalizeLayout(next);
 }
 

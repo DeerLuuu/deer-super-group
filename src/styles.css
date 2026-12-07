@@ -3768,10 +3768,13 @@ label.check input {
 /* S10：首访引导 / 稀疏提示 / 图例 / 帮助 */
 .star-sparse {
   position: absolute;
-  top: 52px;
+  /* 过滤条在窄 Team 面板会换行到 ~90px；52px 会压住状态筛选和“只看”控件。 */
+  top: 96px;
   right: 10px;
+  max-width: calc(100% - 20px);
   z-index: 11;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
   padding: 6px 10px;

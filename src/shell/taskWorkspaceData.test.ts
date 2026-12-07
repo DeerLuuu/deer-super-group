@@ -66,6 +66,18 @@ describe("t241 Task Workspace data", () => {
     expect(result.detail).toContain("上游依赖");
   });
 
+  it("maps the kernel's failed REVIEW_REJECTED shape to the review tab", () => {
+    const result = taskWorkspaceNext({
+      task: { status: "failed", blockedReason: null, failureKind: "REVIEW_REJECTED" },
+      startEnabled: false,
+      startReason: "只有待运行任务可以启动",
+      retryEnabled: true,
+      retryReason: "",
+      unfilledDeps: 0,
+    });
+    expect(result).toMatchObject({ key: "review-tab", tab: "review" });
+  });
+
   it("maps review_rejected to the review tab and preserves run-entry source", () => {
     const rejected = taskWorkspaceNext({
       task: { status: "blocked", blockedReason: "review_rejected", failureKind: null },

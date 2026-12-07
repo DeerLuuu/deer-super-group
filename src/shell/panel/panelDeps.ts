@@ -20,6 +20,8 @@ export type PanelDepsInput = {
 
   selectedTask?: unknown;
   selectedTaskId?: unknown;
+  /** 任务详情「在团队中编辑成员」的目标；TeamDashboard 的 autoEditMemberId 依赖它。 */
+  memberEditTarget?: unknown;
   trace?: unknown;
   busy?: unknown;
   taskStatusFilter?: unknown;
@@ -49,6 +51,8 @@ export type PanelDepsInput = {
   planConfirming?: unknown;
 
   chatMessages?: unknown;
+  /** 消息分页还有更早内容（与 turn 分页独立）；ChatView 的“加载更早”依赖它。 */
+  chatMessagesHasMore?: unknown;
   chatTurnsByAssistant?: unknown;
   chatTurnByUser?: unknown;
   questionsByKey?: unknown;
@@ -67,6 +71,8 @@ export type PanelDepsInput = {
 
   context?: unknown;
   selectedMessageId?: unknown;
+  /** 邮箱已读集合；未读 badge / “全部标为已读”必须随它刷新。 */
+  mailboxReadIds?: unknown;
   selectedBoard?: unknown;
   pollIntent?: unknown;
   watchdogSnapshot?: unknown;
@@ -118,6 +124,8 @@ export function buildPanelDeps(input: PanelDepsInput): PanelDeps {
       input.starmapFocus,
       input.createIntent,
       input.recommendedMembers,
+      // 任务详情「权限 → 在团队中编辑成员」：memberEditTarget 变化必须重渲染团队面板。
+      input.memberEditTarget,
       // t276：TeamDashboard 的成员模型下拉读 snapshot.settings.models/providers。
       input.settings,
     ],
@@ -139,6 +147,7 @@ export function buildPanelDeps(input: PanelDepsInput): PanelDeps {
     ],
     chat: [
       input.chatMessages,
+      input.chatMessagesHasMore,
       input.chatTurnsByAssistant,
       input.chatTurnByUser,
       input.questionsByKey,
@@ -165,6 +174,9 @@ export function buildPanelDeps(input: PanelDepsInput): PanelDeps {
       input.selectedMessageId,
       input.createIntent,
       input.agents,
+      // 已读/未读是 mailbox 本地 UI 状态，但 markAllRead 不改变其他 deps；
+      // 不纳入 deps 会导致未读计数与 aria-live 停留在旧值。
+      input.mailboxReadIds,
     ],
     board: [input.boardEntries, input.agents, input.selectedBoard, input.createIntent],
     polls: [input.workspaceId, input.agents, input.pollIntent],

@@ -81,6 +81,17 @@ export function taskWorkspaceNext(input: {
       tab: "review",
     };
   }
+  if (
+    task.status === "failed" &&
+    /review[_-]?reject/i.test(task.failureKind ?? "")
+  ) {
+    return {
+      key: "review-tab",
+      label: "去评审 / 处理评审拒绝",
+      detail: "评审拒绝了该任务：查看评审 diff 与拒绝原因，处理后重新评审。",
+      tab: "review",
+    };
+  }
   if (task.status === "failed") {
     return {
       key: "retry",

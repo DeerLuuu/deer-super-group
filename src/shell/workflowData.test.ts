@@ -229,6 +229,20 @@ describe("t222 NeedsMe aggregation", () => {
     expect(items.some((item) => item.kind === "merge")).toBe(false);
   });
 
+  it("routes a failed REVIEW_REJECTED task to review instead of retry", () => {
+    const rejected = {
+      ...task("fr1", "failed"),
+      failureKind: "REVIEW_REJECTED",
+    };
+    const items = deriveNeedsMe({ tasks: [rejected] });
+    expect(items).toHaveLength(1);
+    expect(items[0]).toMatchObject({ kind: "review", taskId: "fr1" });
+    expect(deriveWorkflow({ tasks: [rejected] })).toMatchObject({
+      stage: "review",
+      focusTaskId: "fr1",
+    });
+  });
+
   it("returns empty for no actionable state; budget without alert is one item", () => {
     expect(deriveNeedsMe({ tasks: [] })).toEqual([]);
     const items = deriveNeedsMe({
