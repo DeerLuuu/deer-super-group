@@ -62,6 +62,17 @@ export function splitTranslationChunks(text: string, limit = MAX_CHUNK): string[
   return chunks;
 }
 
+/**
+ * Bing 页面里 `params_AbusePreventionHelper = [key, token, ttlMs]`：
+ * key 是时间戳，**第三个元素才是有效期**。旧实现把 key 当 expiresAt，
+ * `Date.now() < key - 60s` 永远为 false → 每个 chunk 都重新抓授权页，
+ * 长文本翻译被限流/失败。缺省或非法 TTL 时回退 30 分钟。
+ */
+export function bingSessionExpiry(nowMs: number, parts: readonly string[]): number {
+  const ttl = Number(parts[2]?.trim());
+  return nowMs + (Number.isFinite(ttl) && ttl > 0 ? Math.min(ttl, 6 * 60 * 60_000) : 30 * 60_000);
+}
+
 export class BingTranslator {
   private session: BingSession | null = null;
   private readonly cache = new Map<string, string>();
@@ -171,7 +182,6 @@ export class BingTranslator {
     const cookies = (response.headers.getSetCookie?.() ?? [])
       .map((cookie) => cookie.split(";")[0])
       .join("; ");
-    const expiresAt = Number(key);
     return {
       host,
       ig,
@@ -179,7 +189,7 @@ export class BingTranslator {
       key,
       token,
       cookies,
-      expiresAt: Number.isFinite(expiresAt) ? expiresAt : Date.now() + 30 * 60_000,
+      expiresAt: bingSessionExpiry(Date.now(), parts),
       counter: 1,
     };
   }

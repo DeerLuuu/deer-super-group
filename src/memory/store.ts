@@ -1343,7 +1343,20 @@ export class MemoryStore {
     } else if (!this.ftsReady || query.useLike || !query.ftsQuery) {
       candidates = this.likeCandidates(input, scopes, query.text, query.terms, now);
     } else {
-      candidates = this.ftsCandidates(input, scopes, query.ftsQuery, now);
+      const fts = this.ftsCandidates(input, scopes, query.ftsQuery, now);
+      // 旧 Store.postBoard/addMemo 写路径不维护 memory_fts；用 LIKE 兜底补齐
+      // 未索引行，避免“刚写入的黑板/备忘录检索不到、重启后才出现”。
+      const known = new Set(fts.map((candidate) => `${candidate.entityType}:${candidate.entity.id}`));
+      for (const candidate of this.likeCandidates(input, scopes, query.text, query.terms, now)) {
+        const key = `${candidate.entityType}:${candidate.entity.id}`;
+        if (known.has(key)) continue;
+        // 只补“根本没建索引”的 legacy 写入；FTS 已索引但被 candidateLimit 截断的行
+        // 不能再用 LIKE 塞回来，否则会绕开 bm25 排序、把低相关噪声排到最佳命中前。
+        if (this.isFtsIndexed(candidate.entityType, candidate.entity.id)) continue;
+        known.add(key);
+        fts.push(candidate);
+      }
+      candidates = fts;
     }
     const hits = this.candidatesToHits(candidates, now);
     const deduped = dedupeHits(hits);
@@ -1384,6 +1397,14 @@ export class MemoryStore {
       }
     }
     return out;
+  }
+
+  private isFtsIndexed(entityType: Candidate["entityType"], entityId: string): boolean {
+    if (!this.ftsReady) return false;
+    const row = this.db
+      .prepare("SELECT 1 AS present FROM memory_fts WHERE entity_type = ? AND entity_id = ? LIMIT 1")
+      .get(entityType, entityId) as { present?: number } | undefined;
+    return Boolean(row);
   }
 
   private ftsCandidates(input: MemorySearchInput, scopes: Set<MemoryScope>, ftsQuery: string, now: string): Candidate[] {

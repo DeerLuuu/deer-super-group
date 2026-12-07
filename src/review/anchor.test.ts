@@ -146,4 +146,89 @@ describe("review thread re-anchor", () => {
     expect(reviewStore.countBlockers(newTarget.id)).toBe(1);
     store.close();
   });
+
+  it("migrates an unanchored blocker to the new target so it stays visible and blocking", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "review-outdated-"));
+    dirs.push(dir);
+    const repo = path.join(dir, "repo");
+    mkdirSync(repo, { recursive: true });
+    git(repo, ["init", "-b", "main"]);
+    git(repo, ["config", "user.email", "review@example.com"]);
+    git(repo, ["config", "user.name", "Review"]);
+    writeFileSync(path.join(repo, "a.txt"), "a\nb\nc\nd\ne\n");
+    git(repo, ["add", "a.txt"]);
+    git(repo, ["commit", "-m", "base"]);
+    const oldHead = git(repo, ["rev-parse", "HEAD"]).trim();
+    git(repo, ["checkout", "-b", "feature"]);
+    // 改变评论所在行，matchThread 会得到 line_changed → outdated。
+    writeFileSync(path.join(repo, "a.txt"), "a\nb\nCHANGED\nd\ne\n");
+    git(repo, ["add", "a.txt"]);
+    git(repo, ["commit", "-m", "change line"]);
+    const newHead = git(repo, ["rev-parse", "HEAD"]).trim();
+
+    const store = new Store(path.join(dir, "db.sqlite"));
+    const workspace = store.createWorkspace("outdated", repo);
+    const agent = store.createAgent({
+      workspaceId: workspace.id,
+      name: "author",
+      role: "engineer",
+      systemPrompt: "",
+      persona: "",
+      agentsMd: "",
+      model: null,
+    }, false);
+    const task = store.createTask({
+      workspaceId: workspace.id,
+      title: "outdated anchor",
+      description: "",
+      acceptance: [],
+      ownerId: agent.id,
+    });
+    const reviewStore = new ReviewStore(store);
+    const targetBody = {
+      workspaceId: workspace.id,
+      taskId: task.id,
+      authorAgentId: agent.id,
+      requesterId: "user",
+      requesterKind: "human" as const,
+      provider: "local" as const,
+      prNumber: null,
+      prUrl: null,
+      baseBranch: "main",
+      baseSha: oldHead,
+      mergeBaseSha: oldHead,
+    };
+    const oldTarget = reviewStore.createTarget({ ...targetBody, headSha: oldHead, diffHash: "old" });
+    const newTarget = reviewStore.createTarget({ ...targetBody, headSha: newHead, diffHash: "new" });
+    const created = reviewStore.createThread({
+      target: oldTarget,
+      filePath: "a.txt",
+      oldPath: null,
+      side: "new",
+      lineStart: 3,
+      lineEnd: 3,
+      severity: "blocker",
+      createdBy: "user",
+      body: "must not silently disappear",
+      contextBefore: ["a", "b"],
+      contextAfter: ["d", "e"],
+    });
+    await reanchorTargets({
+      store,
+      reviewStore,
+      diffs: new ReviewDiffProvider(() => repo),
+      workspaceId: workspace.id,
+      oldTarget,
+      newTarget,
+    });
+
+    const outdated = reviewStore.getThread(created.id)!;
+    expect(outdated.status).toBe("outdated");
+    // 旧实现只改 status，不改 target_id：新 target 看不到、也不计 blocker。
+    expect(outdated.targetId).toBe(newTarget.id);
+    expect(outdated.anchorHeadSha).toBe(newHead);
+    expect(reviewStore.listThreads(newTarget.id).some((thread) => thread.id === created.id)).toBe(true);
+    expect(reviewStore.countBlockers(newTarget.id)).toBe(1);
+    store.close();
+  });
 });

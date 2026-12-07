@@ -66,6 +66,37 @@ function seedTaskRun(
   ).run(runId, taskId, agentId, now);
 }
 
+describe("legacy write-path searchability", () => {
+  it("finds board/memo rows written through Store without waiting for a restart rebuild", () => {
+    const { store, memory, ws } = setup();
+    // 触发 FTS 初始化（此时索引里还没有下面两条 legacy 写入）。
+    memory.search({ workspaceId: ws, query: "warmup" });
+    store.postBoard({
+      workspaceId: ws,
+      board: "lessons",
+      author: "agent-a",
+      kind: "fact",
+      content: "legacy board fts needle",
+    });
+    store.addMemo({
+      workspaceId: ws,
+      agentId: "agent-a",
+      kind: "lesson",
+      content: "legacy memo fts needle",
+      tags: [],
+    });
+    const result = memory.search({
+      workspaceId: ws,
+      agentId: "agent-a",
+      query: "needle",
+      scopes: ["board", "memo"],
+    });
+    const serialized = JSON.stringify(result.hits);
+    expect(serialized).toContain("legacy board fts needle");
+    expect(serialized).toContain("legacy memo fts needle");
+  });
+});
+
 function unwrap<T>(result: MemoryResult<T>): T {
   if (!result.ok) throw new Error(`${result.error.code}: ${result.error.message}`);
   return result.value;

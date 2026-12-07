@@ -285,6 +285,46 @@ describe("review service", () => {
     store.close();
   });
 
+  it("replaceReviewer validates before removing and keeps a human reviewer for advisory agents", async () => {
+    const { store, workspace, task, service } = setup();
+    service.saveConfig(workspace.id, { mode: "required" });
+    await service.ensureTarget(task.id);
+    const advisor = store.createAgent({
+      workspaceId: workspace.id,
+      name: "Advisor",
+      role: "reviewer",
+      systemPrompt: "",
+      persona: "",
+      agentsMd: "",
+      model: null,
+    });
+
+    // role=reviewer 的 agent 目标必须前置拒绝：不得先移除 human/清空批准再失败。
+    await expect(
+      service.replaceReviewer(task.id, "user", advisor.id, "rotate reviewer", "user", "reviewer"),
+    ).rejects.toMatchObject({ code: "REVIEW_FORBIDDEN" });
+    let summary = await service.getSummary(task.id);
+    expect(
+      summary.target.reviewers.some(
+        (reviewer) => reviewer.reviewerId === "user" && reviewer.status !== "removed",
+      ),
+    ).toBe(true);
+
+    // advisory 替换成功，并自动补回默认 human reviewer，required gate 不会 UNASSIGNED。
+    await service.replaceReviewer(task.id, "user", advisor.id, "rotate reviewer", "user", "advisory");
+    summary = await service.getSummary(task.id);
+    expect(
+      summary.target.reviewers.some(
+        (reviewer) => reviewer.reviewerId === "user" && reviewer.status !== "removed",
+      ),
+    ).toBe(true);
+    expect(
+      summary.target.reviewers.find((reviewer) => reviewer.reviewerId === advisor.id)?.role,
+    ).toBe("advisory");
+    expect(summary.gate.ok).toBe(false);
+    if (!summary.gate.ok) expect(summary.gate.code).toBe("REVIEW_PENDING");
+  });
+
   it("blocks processQueue for a ready item until required review passes", async () => {
     const { store, workspace, task, service } = setup();
     service.saveConfig(workspace.id, { mode: "required" });

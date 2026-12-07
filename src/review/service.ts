@@ -252,7 +252,14 @@ export class ReviewService {
   }
 
   private ensureDefaultReviewer(target: ReviewTarget): void {
-    if (target.reviewers.some((reviewer) => reviewer.status !== "removed")) return;
+    // required gate 需要 human reviewer；advisory agent 不能代替默认人类评审。
+    if (
+      target.reviewers.some(
+        (reviewer) => reviewer.reviewerKind === "human" && reviewer.status !== "removed",
+      )
+    ) {
+      return;
+    }
     const reviewer = this.patches.addReviewer(target.id, {
       reviewerId: HUMAN,
       reviewerKind: "human",
@@ -480,11 +487,32 @@ export class ReviewService {
     toReviewerId: string,
     reason: string,
     actor = HUMAN,
+    role: ReviewReviewer["role"] = "reviewer",
   ): Promise<ReviewTarget> {
     assertHuman(actor);
-    const target = await this.removeReviewer(taskId, fromReviewerId, reason, actor);
-    const updated = await this.assignReviewer(taskId, toReviewerId, "reviewer", actor);
-    this.patches.appendEvent(updated, "review.reviewer_replaced", {
+    if (fromReviewerId === toReviewerId) return this.ensureTarget(taskId);
+    // 先校验（不改状态）：旧实现先 remove 再 assign，agent 目标必然被
+    // “required reviewer must be the local human”拒绝，留下无 human reviewer
+    // 且已清空合并批准的坏状态，无法回滚。
+    const target = await this.ensureTarget(taskId);
+    if (!target.reviewers.some((reviewer) => reviewer.reviewerId === fromReviewerId)) {
+      throw new ReviewError("REVIEW_NOT_FOUND", "reviewer not found");
+    }
+    if (toReviewerId === target.authorAgentId) {
+      throw new ReviewError("REVIEW_FORBIDDEN", "author cannot review");
+    }
+    if (toReviewerId !== HUMAN && !this.options.store.getAgent(toReviewerId)) {
+      throw new ReviewError("REVIEW_NOT_FOUND", "reviewer not found");
+    }
+    if (toReviewerId !== HUMAN && role === "reviewer") {
+      throw new ReviewError("REVIEW_FORBIDDEN", "P0 required reviewer must be the local human");
+    }
+    // assign 成功后再 remove；中途失败不会破坏原评审人/批准。
+    const assigned = await this.assignReviewer(taskId, toReviewerId, role, actor);
+    const removed = await this.removeReviewer(taskId, fromReviewerId, reason, actor);
+    // advisory agent 替换 human 时补回默认 human reviewer，避免 REQUIRED gate 永远 UNASSIGNED。
+    this.ensureDefaultReviewer(removed);
+    this.patches.appendEvent(assigned, "review.reviewer_replaced", {
       fromReviewerId,
       toReviewerId,
       actor,
