@@ -635,7 +635,15 @@ app.whenReady().then(() => {
       toReviewerId: string;
       role?: "reviewer" | "advisory";
       reason: string;
-    }) => getReview().replaceReviewer(input.taskId, input.fromReviewerId, input.toReviewerId, input.reason),
+    }) =>
+      getReview().replaceReviewer(
+        input.taskId,
+        input.fromReviewerId,
+        input.toReviewerId,
+        input.reason,
+        undefined,
+        input.role ?? "reviewer",
+      ),
   );
   handle("review:ensure", (taskId: string) => getReview().ensureTarget(taskId));
   handle("review:config:get", (workspaceId: string) => getReview().getConfig(workspaceId));

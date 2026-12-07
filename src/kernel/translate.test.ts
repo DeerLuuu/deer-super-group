@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { isMostlyChinese, splitTranslationChunks } from "./translate.js";
+import { bingSessionExpiry, isMostlyChinese, splitTranslationChunks } from "./translate.js";
 import {
   DEFAULT_TRANSLATION_SETTINGS,
   normalizeTranslationSettings,
@@ -24,6 +24,15 @@ describe("t179 Bing translation helpers", () => {
     expect(splitTranslationChunks("I will read the file.", 900)).toEqual([
       "I will read the file.",
     ]);
+  });
+
+  it("uses the third abuse-helper element as the session TTL instead of the timestamp key", () => {
+    const now = Date.parse("2026-01-01T00:00:00.000Z");
+    // [key(timestamp), token, ttlMs]
+    expect(bingSessionExpiry(now, ["1767225600000", "token", "3600000"])).toBe(now + 3_600_000);
+    // 缺省 TTL → 30 分钟，而不是把 key 当过期时间。
+    expect(bingSessionExpiry(now, ["1767225600000", "token"])).toBe(now + 1_800_000);
+    expect(bingSessionExpiry(now, ["1767225600000", "token", "NaN"])).toBe(now + 1_800_000);
   });
 
   it("normalizes translation settings with Bing as the default source", () => {

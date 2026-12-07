@@ -63,17 +63,17 @@ export async function reanchorTargets(input: {
       if (renameTo?.startsWith("rename to ")) mappedPath = renameTo.slice("rename to ".length);
     }
     if (status === "D") {
-      markOutdated(reviewStore, thread, "file_deleted");
+      markOutdated(reviewStore, thread, "file_deleted", input.newTarget, mappedPath);
       continue;
     }
     const oldBlob = await diffs.readBlob(input.workspaceId, input.oldTarget.headSha, thread.filePath);
     const newBlob = await diffs.readBlob(input.workspaceId, input.newTarget.headSha, mappedPath);
     if (oldBlob == null || newBlob == null || oldBlob.includes("\0") || newBlob.includes("\0")) {
-      markOutdated(reviewStore, thread, "binary_or_deleted");
+      markOutdated(reviewStore, thread, "binary_or_deleted", input.newTarget, mappedPath);
       continue;
     }
     if (oldBlob.length > 1024 * 1024 || newBlob.length > 1024 * 1024) {
-      markOutdated(reviewStore, thread, "too_large");
+      markOutdated(reviewStore, thread, "too_large", input.newTarget, mappedPath);
       continue;
     }
     const result = matchThread(thread, oldBlob.split(/\r?\n/), newBlob.split(/\r?\n/));
@@ -111,15 +111,38 @@ export async function reanchorTargets(input: {
           new Date().toISOString(),
         );
     } else {
-      markOutdated(reviewStore, thread, result.reason ?? "not_found");
+      markOutdated(reviewStore, thread, result.reason ?? "not_found", input.newTarget, mappedPath);
     }
   }
 }
 
-function markOutdated(reviewStore: ReviewStore, thread: ReviewThread, reason: string): void {
+function markOutdated(
+  reviewStore: ReviewStore,
+  thread: ReviewThread,
+  reason: string,
+  newTarget: ReviewTarget,
+  mappedPath?: string,
+): void {
+  // 已解决的评论不是 blocker，也不应因为换 head 被重新标成 outdated。
+  if (thread.status === "resolved") return;
+  const now = new Date().toISOString();
+  // 必须把 thread 迁到新 target：否则它在新 target 的列表里不可见、
+  // 不计入 blocker，reopen/resolve 也会因 target 不匹配而 NOT_FOUND。
   reviewStore.store.db
-    .prepare("UPDATE review_threads SET status = 'outdated', outdated_reason = ?, reanchored_at = ? WHERE id = ?")
-    .run(reason, new Date().toISOString(), thread.id);
+    .prepare(
+      `UPDATE review_threads
+       SET target_id = ?, anchor_head_sha = ?, file_path = COALESCE(?, file_path),
+           status = 'outdated', outdated_reason = ?, reanchored_at = ?
+       WHERE id = ?`,
+    )
+    .run(
+      newTarget.id,
+      newTarget.headSha,
+      mappedPath ?? null,
+      reason,
+      now,
+      thread.id,
+    );
   reviewStore.store.db
     .prepare(
       `INSERT INTO review_reanchor_log(id, thread_id, from_head_sha, to_head_sha, from_line, to_line, result, reason, created_at)
@@ -129,11 +152,11 @@ function markOutdated(reviewStore: ReviewStore, thread: ReviewThread, reason: st
       `reanchor_${Date.now()}_${Math.random().toString(16).slice(2)}`,
       thread.id,
       thread.anchorHeadSha,
-      thread.anchorHeadSha,
+      newTarget.headSha,
       thread.lineStart,
       null,
       "outdated",
       reason,
-      new Date().toISOString(),
+      now,
     );
 }
