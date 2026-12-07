@@ -391,7 +391,13 @@ export class AppService {
    */
   private readonly pendingApprovals = new Map<
     string,
-    { resolve: (result: RiskApprovalResult) => void; timer: NodeJS.Timeout }
+    {
+      resolve: (result: RiskApprovalResult) => void;
+      timer: NodeJS.Timeout;
+      workspaceId: string;
+      taskId: string;
+      request: RiskApprovalRequest;
+    }
   >();
   private readonly approvalListeners = new Set<(request: RiskApprovalRequest) => void>();
 
@@ -993,6 +999,9 @@ export class AppService {
 
   createTask(input: CreateTaskInput): Task {
     if (!input.title.trim()) throw new Error("task title is required");
+    if (!this.store.getWorkspace(input.workspaceId)) {
+      throw new Error(`workspace not found: ${input.workspaceId}`);
+    }
     const task = this.tasks.createTask({
       workspaceId: input.workspaceId,
       title: input.title.trim(),
@@ -1123,17 +1132,26 @@ export class AppService {
       throw new Error(`agent not found in workspace: ${agentId ?? "unknown"}`);
     }
     const messages = this.store.listChatMessages(workspaceId, resolvedAgent.id, 200);
+    // 轨迹必须取“最近”事件：listEvents(ASC) 在长会话里会停在最早的 500 条，
+    // 让最近的思考/工具调用永远不可见。listRecentChatEvents 内部 DESC+reverse。
+    // 同时按 payload.agentId 过滤，避免成员对话里混入 Router 的轨迹。
     const events = this.store
-      .listEvents({ aggregateType: "chat", aggregateId: workspaceId, limit: 500 })
-      .filter((event) =>
-        [
-          "chat.reasoning",
-          "chat.tool_call",
-          "chat.tool_result",
-          "chat.context_cleared",
-          "chat.context_compacted",
-        ].includes(event.type),
-      );
+      .listRecentChatEvents(workspaceId, 500)
+      .filter((event) => {
+        if (
+          ![
+            "chat.reasoning",
+            "chat.tool_call",
+            "chat.tool_result",
+            "chat.context_cleared",
+            "chat.context_compacted",
+          ].includes(event.type)
+        ) {
+          return false;
+        }
+        const payload = (event.payload ?? {}) as Record<string, unknown>;
+        return typeof payload.agentId !== "string" || payload.agentId === resolvedAgent.id;
+      });
     const reasoningEvents = events.filter((event) => event.type === "chat.reasoning");
     const hasReasoningEvents = reasoningEvents.length > 0;
     const firstReasoningAt = reasoningEvents
@@ -1702,6 +1720,8 @@ export class AppService {
   }
 
   cancelChat(workspaceId: string, agentId: string): void {
+    // chat 审批的 taskId 为空：只取消本 workspace 的 chat 审批。
+    this.denyPendingApprovals({ workspaceId, taskId: "" });
     this.chatAborts.get(chatAbortKey(workspaceId, agentId))?.abort();
   }
 
@@ -1760,7 +1780,13 @@ export class AppService {
         this.pendingApprovals.delete(requestId);
         resolve({ approved: false, outcome: "timeout" });
       }, RISK_APPROVAL_TIMEOUT_MS);
-      this.pendingApprovals.set(requestId, { resolve, timer });
+      this.pendingApprovals.set(requestId, {
+        resolve,
+        timer,
+        workspaceId: input.workspaceId,
+        taskId: input.taskId,
+        request,
+      });
       for (const listener of this.approvalListeners) {
         try {
           listener(request);
@@ -1769,6 +1795,28 @@ export class AppService {
         }
       }
     });
+  }
+
+  /**
+   * 取消会话/Run 时终止其待审批请求：UI 弹窗立即失效，且迟到的批准无法再执行工具。
+   * taskId="" 表示 chat 审批（无任务）；按 workspace + task 精确过滤，避免误伤其他任务。
+   */
+  private denyPendingApprovals(filter: { workspaceId: string; taskId?: string }): void {
+    for (const [requestId, pending] of [...this.pendingApprovals.entries()]) {
+      if (pending.workspaceId !== filter.workspaceId) continue;
+      if (filter.taskId !== undefined && pending.taskId !== filter.taskId) continue;
+      this.pendingApprovals.delete(requestId);
+      clearTimeout(pending.timer);
+      pending.resolve({ approved: false, outcome: "denied" });
+    }
+  }
+
+  /**
+   * 窗口重载/重新打开后拉取未决审批：事件型推送只发一次，若当时 renderer
+   * 尚未订阅（或窗口被关闭）会丢失，120s 后静默超时。
+   */
+  listPendingRiskApprovals(): RiskApprovalRequest[] {
+    return [...this.pendingApprovals.values()].map((pending) => pending.request);
   }
 
   /** renderer 人工回执：requestId 一次性消费（不存在的 id 直接拒绝，防重放/残留）。 */
@@ -2208,7 +2256,7 @@ export class AppService {
       `${board.length} 条`,
     );
 
-    const memos = this.store.searchMemos(workspaceId, "", 10);
+    const memos = this.store.searchMemos(workspaceId, "", 10, agent.id);
     push(
       "memos",
       "成员备忘录",
@@ -2428,6 +2476,8 @@ export class AppService {
           description: task.description,
           acceptance: task.acceptance,
           ownerId: task.ownerId,
+          // priority 必须进入 task.created 快照；裸 SQL 更新会在 rebuild 后丢失。
+          priority: task.priority,
         }),
       );
       const byDraftId = new Map(input.tasks.map((task, index) => [task.id, created[index]!.id]));
@@ -2440,7 +2490,6 @@ export class AppService {
           reason: "plan.confirm",
           actor: "Router",
         });
-        this.store.db.prepare("UPDATE tasks SET priority = ? WHERE id = ?").run(task.priority, id);
       });
       const taskIds = created.map((task) => task.id);
       this.store.appendEventIdempotent({
@@ -2490,6 +2539,8 @@ export class AppService {
   }
 
   cancelTask(taskId: string): Task {
+    const task = this.store.getTask(taskId);
+    if (task) this.denyPendingApprovals({ workspaceId: task.workspaceId, taskId });
     return this.kernel.cancelTask(taskId);
   }
 
@@ -2507,6 +2558,9 @@ export class AppService {
   }
 
   cancelRun(runId: string): Run {
+    const run = this.store.getRun(runId);
+    const task = run ? this.store.getTask(run.taskId) : null;
+    if (task) this.denyPendingApprovals({ workspaceId: task.workspaceId, taskId: task.id });
     return this.kernel.cancelRun(runId);
   }
 
@@ -2767,17 +2821,21 @@ export class AppService {
       }
     })();
 
-    this.store.saveSummary({
-      taskId: task.id,
-      runId: run.id,
-      goal: task.title,
-      changes: [],
-      files: [],
-      tests: [],
-      decisions: [],
-      risks: [],
-      openQuestions: [],
-    });
+    // task.complete 已写入带 changes/files/tests/openQuestions 的结构化摘要时，
+    // 不能被这次 Run 收尾的空摘要覆盖（getSummaryForTask 取最新一条）。
+    if (!this.store.getSummaryForRun(run.id)) {
+      this.store.saveSummary({
+        taskId: task.id,
+        runId: run.id,
+        goal: task.title,
+        changes: [],
+        files: [],
+        tests: [],
+        decisions: [],
+        risks: [],
+        openQuestions: [],
+      });
+    }
 
     return {
       summary: result.text || "任务完成。",

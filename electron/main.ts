@@ -719,6 +719,8 @@ app.whenReady().then(() => {
   handle("risk:approval_response", (requestId: string, approved: boolean) =>
     getService().respondRiskApproval(requestId, approved),
   );
+  // 重载/重开窗口时补拉未决审批，避免事件丢失导致静默超时。
+  handle("risk:pending", () => getService().listPendingRiskApprovals());
 
   // t448/G12：后台任务控制台。仅 preload 人类 UI 通道；不注册 kernel/Agent 工具。
   handle("console:list", (workspaceId: string) => {

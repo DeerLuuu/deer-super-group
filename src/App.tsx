@@ -2002,13 +2002,32 @@ export default function App() {
 
   // t58 IF-05：主进程高风险审批请求 → 人类审批弹窗；拒绝/超时在主进程写审计事件。
   useEffect(() => {
-    return window.deer.onRiskApproval((request) => {
+    let disposed = false;
+    const apply = (request: RiskApprovalRequest) => {
       setRiskApprovals((current) =>
         current.some((item) => item.requestId === request.requestId)
           ? current
           : [...current, request],
       );
-    });
+    };
+    const off = window.deer.onRiskApproval(apply);
+    // 事件推送只发一次：重载/重开窗口/晚订阅时从主进程补拉未决审批。
+    // 旧版 preload / 测试 stub 可能没有该方法，不能让它同步抛错。
+    const pendingApi = window.deer.listPendingRiskApprovals;
+    if (typeof pendingApi === "function") {
+      void pendingApi()
+        .then((pending) => {
+          if (disposed || !Array.isArray(pending)) return;
+          for (const request of pending) apply(request);
+        })
+        .catch(() => {
+          // 补拉失败不阻断正常事件订阅（旧主进程可能没有该通道）。
+        });
+    }
+    return () => {
+      disposed = true;
+      off();
+    };
   }, []);
 
   // t58 IF-05：审批超过主进程超时时间后自动收起弹窗并提示——

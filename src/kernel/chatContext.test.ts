@@ -197,4 +197,60 @@ describe("t170 chat context commands", () => {
     expect(entries[1]).toMatchObject({ step: 1, detail: "先列目录" });
     expect(entries[4]).toMatchObject({ step: 2, detail: "再读配置" });
   });
+
+  it("keeps the most recent 500 trajectory events instead of the oldest", async () => {
+    const { service, workspacePath } = setup();
+    const { workspace, router } = await open(service, workspacePath);
+    const append = (text: string, index: number) =>
+      service.store.appendEvent({
+        aggregateType: "chat",
+        aggregateId: workspace.id,
+        type: "chat.reasoning",
+        actor: "agent:Router",
+        payload: { agentId: router.id, step: 1, text },
+        occurredAt: new Date(Date.UTC(2026, 0, 1, 0, 0, index)).toISOString(),
+      });
+    append("oldest-reasoning", 0);
+    for (let index = 1; index < 520; index += 1) append(`reasoning-${index}`, index);
+    append("latest-reasoning", 520);
+
+    const entries = service.getChatTrajectory(workspace.id, router.id);
+    const details = entries.filter((entry) => entry.kind === "reasoning").map((entry) => entry.detail);
+    expect(details).toHaveLength(500);
+    expect(details).toContain("latest-reasoning");
+    expect(details).not.toContain("oldest-reasoning");
+    expect(details).not.toContain("reasoning-20");
+  });
+
+  it("does not mix another agent's chat events into the trajectory", async () => {
+    const { service, workspacePath } = setup();
+    const { workspace, router } = await open(service, workspacePath);
+    const member = service.store.createAgent({
+      workspaceId: workspace.id,
+      name: "Aster",
+      role: "engineer",
+      systemPrompt: "",
+      persona: "",
+      agentsMd: "",
+      model: null,
+    });
+    const append = (agentId: string, text: string) =>
+      service.store.appendEvent({
+        aggregateType: "chat",
+        aggregateId: workspace.id,
+        type: "chat.reasoning",
+        actor: "agent:test",
+        payload: { agentId, step: 1, text },
+        occurredAt: "2026-01-01T00:00:00.000Z",
+      });
+    append(router.id, "router-reasoning");
+    append(member.id, "member-reasoning");
+
+    const routerEntries = service.getChatTrajectory(workspace.id, router.id);
+    expect(routerEntries.map((entry) => entry.detail)).toContain("router-reasoning");
+    expect(routerEntries.map((entry) => entry.detail)).not.toContain("member-reasoning");
+    const memberEntries = service.getChatTrajectory(workspace.id, member.id);
+    expect(memberEntries.map((entry) => entry.detail)).toContain("member-reasoning");
+    expect(memberEntries.map((entry) => entry.detail)).not.toContain("router-reasoning");
+  });
 });
