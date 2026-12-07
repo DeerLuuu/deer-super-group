@@ -194,6 +194,8 @@ export interface DeerApi {
   onRiskApproval(listener: (request: RiskApprovalRequest) => void): () => void;
   /** t58 IF-05：人工回执（单次 requestId；Agent 无自行批准路径）。 */
   respondRiskApproval(requestId: string, approved: boolean): Promise<boolean>;
+  /** 窗口重载/重开后补拉未决审批（与 risk:approval 事件去重合并）。 */
+  listPendingRiskApprovals(): Promise<RiskApprovalRequest[]>;
   // t64：交互画布索引（P0 渲染不依赖，Dock/导出 P1 使用）。
   listChatArtifacts(workspaceId: string, agentId?: string): Promise<ChatArtifactRecord[]>;
   getChatArtifact(workspaceId: string, artifactId: string): Promise<ChatArtifactRecord | null>;

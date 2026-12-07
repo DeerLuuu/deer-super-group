@@ -235,6 +235,19 @@ describe("permission policy (DESIGN §15.2)", () => {
     expect(isReadOnlyShell("cat package.json")).toBe(true);
     expect(isReadOnlyShell("curl http://evil.example")).toBe(false);
     expect(isReadOnlyShell("git push origin main")).toBe(false);
+    // 前缀命中 ≠ 只读：敏感文件、工作区外路径、写分支、--output、环境变量展开都必须拒绝。
+    expect(isReadOnlyShell("cat .env")).toBe(false);
+    expect(isReadOnlyShell("cat .env.local")).toBe(false);
+    expect(isReadOnlyShell("cat .ssh/config")).toBe(false);
+    expect(isReadOnlyShell("cat ../outside.txt")).toBe(false);
+    expect(isReadOnlyShell("type C:\\Users\\me\\.ssh\\id_rsa")).toBe(false);
+    expect(isReadOnlyShell("git branch -D feature")).toBe(false);
+    expect(isReadOnlyShell("git branch --list")).toBe(true);
+    expect(isReadOnlyShell("git show --output=.env HEAD")).toBe(false);
+    expect(isReadOnlyShell("git show HEAD:.env")).toBe(false);
+    expect(isReadOnlyShell("git diff main...HEAD")).toBe(true);
+    expect(isReadOnlyShell("find . -delete")).toBe(false);
+    expect(isReadOnlyShell("echo %DEEPSEEK_API_KEY%")).toBe(false);
   });
 
   it("t55 修复：只读 shell 拒绝组合语法（串联/管道/重定向/命令替换）", () => {

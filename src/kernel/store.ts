@@ -1815,7 +1815,9 @@ export class Store {
     });
   }
 
-  createTask(input: CreateTaskInput & { ownerId?: string | null; dependsOn?: string[] }): Task {
+  createTask(
+    input: CreateTaskInput & { ownerId?: string | null; dependsOn?: string[]; priority?: number },
+  ): Task {
     return this.withTransaction(() => {
       const dependsOn = [...(input.dependsOn ?? [])];
       this.validateTaskOwner(input.workspaceId, input.ownerId ?? null);
@@ -1838,7 +1840,7 @@ export class Store {
         createdAt: now(),
         startedAt: null,
         endedAt: null,
-        priority: 50,
+        priority: Number.isFinite(input.priority) ? Math.round(input.priority as number) : 50,
         queuedAt: null,
         blockedReason: dependsSatisfied ? null : "waiting_dependencies",
         failureKind: null,
@@ -2100,7 +2102,13 @@ export class Store {
           aggregateId: id,
           type: "task.status_changed",
           actor: "system",
-          payload: { from: current.status, to: statusPatch, reason: "store.updateTask" },
+          // patch 让事件重放/投影能恢复 summary/endedAt 等字段（不只 status）。
+          payload: {
+            from: current.status,
+            to: statusPatch,
+            reason: "store.updateTask",
+            patch: eventPatch,
+          },
           schemaVersion: 2,
         });
       } else {
@@ -3101,12 +3109,20 @@ export class Store {
     return memo;
   }
 
-  searchMemos(workspaceId: string, query: string, limit = 20): Memo[] {
-    const rows = this.db
-      .prepare(
-        "SELECT * FROM memos WHERE workspace_id = ? AND content LIKE ? ORDER BY created_at DESC LIMIT ?",
-      )
-      .all(workspaceId, `%${query}%`, limit) as Row[];
+  searchMemos(workspaceId: string, query: string, limit = 20, agentId?: string | null): Memo[] {
+    // 备忘录是“成员私有”的：memo.search 工具与上下文面板必须强制 owner，
+    // 否则任意 Agent 都能读到同 workspace 其他成员的 lesson/failure/preference。
+    const rows = agentId
+      ? (this.db
+          .prepare(
+            "SELECT * FROM memos WHERE workspace_id = ? AND agent_id = ? AND content LIKE ? ORDER BY created_at DESC LIMIT ?",
+          )
+          .all(workspaceId, agentId, `%${query}%`, limit) as Row[])
+      : (this.db
+          .prepare(
+            "SELECT * FROM memos WHERE workspace_id = ? AND content LIKE ? ORDER BY created_at DESC LIMIT ?",
+          )
+          .all(workspaceId, `%${query}%`, limit) as Row[]);
     return rows.map(toMemo);
   }
 
@@ -3139,6 +3155,14 @@ export class Store {
     const row = this.db
       .prepare("SELECT * FROM summaries WHERE task_id = ? ORDER BY created_at DESC LIMIT 1")
       .get(taskId) as Row | undefined;
+    return row ? toSummary(row) : null;
+  }
+
+  /** 某次 Run 是否已有结构化摘要（task.complete 写入）；用于避免空摘要覆盖。 */
+  getSummaryForRun(runId: string): TaskSummary | null {
+    const row = this.db
+      .prepare("SELECT * FROM summaries WHERE run_id = ? ORDER BY created_at DESC LIMIT 1")
+      .get(runId) as Row | undefined;
     return row ? toSummary(row) : null;
   }
 

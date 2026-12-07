@@ -11,7 +11,7 @@ export class TaskGraphService {
   constructor(private readonly store: Store) {}
 
   createTask(
-    input: CreateTaskInput & { ownerId?: string | null; dependsOn?: string[] },
+    input: CreateTaskInput & { ownerId?: string | null; dependsOn?: string[]; priority?: number },
   ): Task {
     return this.store.createTask(input);
   }

@@ -223,8 +223,11 @@ describe("IF-05：审批生命周期（AppService）", () => {
 
     const pending = service.requestRiskApproval(approvalRequest());
     expect(requests).toHaveLength(1);
+    // 窗口重载后补拉未决审批：与事件推送使用同一 requestId。
+    expect(service.listPendingRiskApprovals()).toEqual([requests[0]]);
     expect(service.respondRiskApproval(requests[0].requestId, true)).toBe(true);
     await expect(pending).resolves.toEqual({ approved: true, outcome: "approved" });
+    expect(service.listPendingRiskApprovals()).toEqual([]);
     expect(service.respondRiskApproval(requests[0].requestId, true)).toBe(false);
   });
 

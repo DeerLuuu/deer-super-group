@@ -46,7 +46,6 @@ const READONLY_SHELL_PREFIXES = [
   "tail ",
   "grep ",
   "rg ",
-  "find ",
   "where ",
   "node --version",
   "node -v",
@@ -66,15 +65,61 @@ const READONLY_SHELL_PREFIXES = [
  */
 const SHELL_COMPOSITION_PATTERN = /[;&|<>`\r\n$]/;
 
+/** 只读 git branch 允许的 flag（`git branch <name>` / `-D` 会写仓库）。 */
+const READONLY_BRANCH_ARG = /^(?:-a|-r|-v|-vv|--list|--show-current|--contains|--no-contains|--merged|--no-merged|--points-at|--sort=.+|--format=.+|--column(?:=.+)?|--no-column|--omit-empty|--no-omit-empty)$/;
+
+/**
+ * 只读 shell 的单个参数校验（大小写已归一化前的原文）。
+ * 前缀匹配不足以支撑“只读”承诺：`cat .env`、`type C:\...\.ssh\id_rsa`、
+ * `git branch -D`、`git show --output=x` 都会命中前缀却读取/破坏工作区外内容。
+ */
+function isSafeReadonlyShellArg(token: string): boolean {
+  const raw = token.replace(/^['"]|['"]$/g, "");
+  if (!raw) return true;
+  if (raw.startsWith("-")) return true;
+  // Windows 环境变量展开（echo %DEEPSEEK_API_KEY%）会泄漏秘密。
+  if (/%[A-Za-z_][A-Za-z0-9_]*%/.test(raw)) return false;
+  // `~` 和绝对路径都指向工作区之外；`..` 段用于目录逃逸。
+  if (raw.startsWith("~") || /^(?:[A-Za-z]:[\\/]|[\\/])/.test(raw)) return false;
+  if (
+    raw === ".." ||
+    raw.startsWith("../") ||
+    raw.startsWith("..\\") ||
+    raw.includes("/../") ||
+    raw.includes("\\..\\")
+  ) {
+    return false;
+  }
+  // `git show HEAD:.env` 用冒号访问 blob 路径，同样要按敏感路径检查。
+  const normalized = raw.replace(/:/g, "/").replace(/\\/g, "/");
+  return !isSensitivePath(normalized);
+}
+
 export function isReadOnlyShell(command: string): boolean {
   const trimmed = command.trim().toLowerCase();
   if (!trimmed) return false;
   if (SHELL_COMPOSITION_PATTERN.test(trimmed)) return false;
-  return READONLY_SHELL_PREFIXES.some((prefix) => {
+  const tokens = trimmed.split(/\s+/);
+  const allowed = READONLY_SHELL_PREFIXES.some((prefix) => {
     // 前缀必须落在词边界上：避免 `lsof` 被 `ls` 前缀命中。
     const normalized = prefix.trim();
     return trimmed === normalized || trimmed.startsWith(`${normalized} `);
   });
+  if (!allowed) return false;
+  // git branch / git show / git diff 的写/外部读取参数白名单（前缀之外的补充门禁）。
+  if (tokens[0] === "git" && tokens[1] === "branch") {
+    const args = tokens.slice(2);
+    if (args.some((arg) => arg.startsWith("-") && !READONLY_BRANCH_ARG.test(arg))) return false;
+    if (args.some((arg) => !arg.startsWith("-"))) return false;
+  }
+  if (
+    tokens[0] === "git" &&
+    (tokens[1] === "show" || tokens[1] === "diff") &&
+    tokens.some((arg) => /^--output(?:=.*)?$/i.test(arg) || /^-o(?:=.*)?$/i.test(arg))
+  ) {
+    return false;
+  }
+  return tokens.every(isSafeReadonlyShellArg);
 }
 
 function toolRisk(name: string): ToolRisk {

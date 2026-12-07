@@ -13,6 +13,33 @@ export type RiskApprovalOutcome = {
   outcome: "approved" | "denied" | "timeout";
 };
 
+/**
+ * 审批等待必须可被 AbortSignal 打断：取消会话/Run 后不能再等默认 120s，
+ * 更不能在用户取消后接受迟到的“批准”并执行工具。
+ */
+function awaitApprovalOrAbort(
+  request: Promise<RiskApprovalOutcome>,
+  signal?: AbortSignal,
+): Promise<RiskApprovalOutcome | null> {
+  if (!signal) return request;
+  if (signal.aborted) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value: RiskApprovalOutcome | null) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    const onAbort = () => finish(null);
+    signal.addEventListener("abort", onAbort, { once: true });
+    request.then(
+      (value) => finish(value),
+      () => finish({ approved: false, outcome: "timeout" }),
+    );
+  });
+}
+
 const execFileAsync = promisify(execFile);
 
 const SKIP_DIRS = new Set([
@@ -141,6 +168,7 @@ export class ToolRegistry {
     if (!toolAllowedByPolicy(tool, policy)) {
       return { ok: false, error: `tool not available in ${policy?.mode ?? "current"} context: ${name}` };
     }
+    if (ctx.signal?.aborted) return { ok: false, error: "aborted" };
     // DESIGN §15.2：权限是执行层硬门禁，每次工具调用前检查。
     if (ctx.permission) {
       const decision = policyCheck(ctx.permission, name, args);
@@ -155,20 +183,39 @@ export class ToolRegistry {
         this.recordRiskDecision(ctx, name, args, decision.risk, "approved", vote.event);
       } else if (decision.action === "human_confirm") {
         // t58 IF-05（DESIGN §15.3 第 4 条）：高风险 → 人类审批 UI（单次生效）。
-        let result: RiskApprovalOutcome = { approved: false, outcome: "timeout" };
+        let result: RiskApprovalOutcome | null = { approved: false, outcome: "timeout" };
         if (ctx.requestApproval) {
           try {
-            const outcome = await ctx.requestApproval({
-              toolName: name,
-              target: describeTarget(name, args),
-              risk: decision.risk,
-              reason: decision.reason,
-            });
+            const outcome = await awaitApprovalOrAbort(
+              ctx.requestApproval({
+                toolName: name,
+                target: describeTarget(name, args),
+                risk: decision.risk,
+                reason: decision.reason,
+              }),
+              ctx.signal,
+            );
             // 防御：回调返回异常形状时按未批准处理，绝不默认放行。
             if (outcome && typeof outcome.approved === "boolean") result = outcome;
+            else result = null;
           } catch {
             result = { approved: false, outcome: "timeout" };
           }
+        }
+        if (result === null || ctx.signal?.aborted) {
+          // 取消后迟到的“批准”不能执行工具；写审计并返回 aborted。
+          this.recordRiskDecision(ctx, name, args, decision.risk, "rejected", {
+            decision: "cancelled",
+            target: describeTarget(name, args),
+          });
+          this.recordDenied(
+            ctx,
+            name,
+            args,
+            "操作已取消（等待高风险确认期间会话/运行被取消），未执行",
+            decision.risk,
+          );
+          return { ok: false, error: "aborted" };
         }
         if (result.approved) {
           // 批准仅对该次调用生效：写审计后放行本次执行；不改变 Agent 权限、不产生持久批准。
@@ -681,7 +728,10 @@ const taskGet: ToolDefinition = {
   async execute(args, ctx) {
     const parsed = z.object({ taskId: z.string() }).parse(args);
     const task = ctx.store.getTask(parsed.taskId);
-    if (!task) throw new Error(`task not found: ${parsed.taskId}`);
+    // 工具边界按 workspace 隔离：不能读其他工作区的任务（IPC/Agent 同路径）。
+    if (!task || task.workspaceId !== ctx.workspaceId) {
+      throw new Error(`task not found: ${parsed.taskId}`);
+    }
     return task;
   },
 };
@@ -728,11 +778,40 @@ const taskComplete: ToolDefinition = {
       .parse(args);
     const task = ctx.store.getTask(ctx.taskId);
     if (!task) throw new Error(`task not found: ${ctx.taskId}`);
-    ctx.store.updateTask(ctx.taskId, {
-      status: "done",
-      summary: parsed.summary,
-      endedAt: new Date().toISOString(),
-    });
+    // reviewPolicy=required 时只能进入 review；直接写 done 会绕过
+    // completeRun 的评审分支（以及后续 approval/reject 流程）。
+    const reviewRequired = ctx.store.getSetting("kernel.reviewPolicy") === "required";
+    if (reviewRequired) {
+      ctx.store.updateTask(ctx.taskId, { status: "review", summary: parsed.summary });
+      ctx.store.appendEvent({
+        aggregateType: "task",
+        aggregateId: ctx.taskId,
+        type: "task.status_changed",
+        actor: `agent:${ctx.agentName}`,
+        payload: {
+          from: task.status,
+          to: "review",
+          reason: "review_required",
+          runId: ctx.runId,
+          patch: { summary: parsed.summary },
+        },
+        schemaVersion: 2,
+      });
+      ctx.store.appendEvent({
+        aggregateType: "task",
+        aggregateId: ctx.taskId,
+        type: "task.review_requested",
+        actor: `agent:${ctx.agentName}`,
+        payload: { runId: ctx.runId, policy: "required" },
+        schemaVersion: 2,
+      });
+    } else {
+      ctx.store.updateTask(ctx.taskId, {
+        status: "done",
+        summary: parsed.summary,
+        endedAt: new Date().toISOString(),
+      });
+    }
     ctx.store.saveSummary({
       taskId: ctx.taskId,
       runId: ctx.runId,
@@ -837,7 +916,6 @@ const boardPost: ToolDefinition = {
       content: { type: "string" },
       refs: { type: "array", items: { type: "string" } },
       confidence: { type: "string", enum: ["low", "medium", "high"] },
-      pinned: { type: "boolean" },
     },
     required: ["board", "kind", "content"],
   },
@@ -849,6 +927,7 @@ const boardPost: ToolDefinition = {
         content: z.string().min(1),
         refs: z.array(z.string()).default([]),
         confidence: z.enum(["low", "medium", "high"]).default("medium"),
+        // 兼容旧调用：接受 pinned 字段但强制 false（pin 是人类治理操作）。
         pinned: z.boolean().default(false),
       })
       .parse(args);
@@ -860,7 +939,7 @@ const boardPost: ToolDefinition = {
       content: parsed.content,
       refs: parsed.refs,
       confidence: parsed.confidence,
-      pinned: parsed.pinned,
+      pinned: false,
     });
   },
 };
@@ -931,7 +1010,7 @@ const memoSearch: ToolDefinition = {
     const parsed = z
       .object({ query: z.string().min(1), limit: z.number().int().min(1).max(50).default(10) })
       .parse(args);
-    return ctx.store.searchMemos(ctx.workspaceId, parsed.query, parsed.limit);
+    return ctx.store.searchMemos(ctx.workspaceId, parsed.query, parsed.limit, ctx.agentId);
   },
 };
 

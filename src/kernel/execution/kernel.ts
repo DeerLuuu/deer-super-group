@@ -511,7 +511,11 @@ export class ExecutionKernel {
       this.setAgentIdleIfFree(run.agentId);
     });
     controller?.abort();
-    if (run.taskId) this.rejectWaiters(run.taskId, new Error("run cancelled"));
+    if (run.taskId) {
+      this.rejectWaiters(run.taskId, new Error("run cancelled"));
+      // 取消 Run 与 failRun 一样要让依赖方拿到 dependency_failed，而不是永久等待依赖。
+      this.refreshDependentTasks(run.taskId);
+    }
     return this.requireRun(runId);
   }
 

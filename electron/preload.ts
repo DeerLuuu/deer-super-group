@@ -115,6 +115,7 @@ const api: DeerApi = {
   },
   respondRiskApproval: (requestId: string, approved: boolean) =>
     ipcRenderer.invoke("risk:approval_response", requestId, approved),
+  listPendingRiskApprovals: () => ipcRenderer.invoke("risk:pending"),
   // t64：交互画布与提问表单（只做类型转发，业务校验在主进程）。
   listChatArtifacts: (workspaceId: string, agentId?: string) =>
     ipcRenderer.invoke("chat:artifacts:list", workspaceId, agentId),
