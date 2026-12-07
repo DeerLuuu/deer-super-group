@@ -386,6 +386,56 @@ describe("t144 watchdog service", () => {
     }
   });
 
+  it("treats the first tick after a restart as a fresh baseline and clears the persisted deadman", () => {
+    const { store, workspace, clock, kernel, watchdog } = setup(async () => ({ summary: "ok" }));
+    // 模拟上一次会话：心跳停在 3 分钟前，并遗留 deadman 状态与告警。
+    const staleAt = new Date(clock.now() - 3 * 60_000).toISOString();
+    watchdog.watchdog.markTick(workspace.id, staleAt);
+    watchdog.watchdog.markDeadman(workspace.id, staleAt);
+    const staleAlert = watchdog.watchdog.createAlert({
+      workspaceId: workspace.id,
+      kind: "deadman",
+      severity: "critical",
+      title: "看门狗心跳中断",
+      detail: { gapMs: 180_000, lastTickAt: staleAt },
+      dedupeKey: `${workspace.id}:deadman:restart-fixture`,
+    });
+    watchdog.close();
+
+    const restarted = new WatchdogService({ store, kernel, clock, autoTick: false });
+    restarted.tick(clock.now());
+    const snapshot = restarted.getSnapshot(workspace.id);
+    expect(snapshot.ok).toBe(true);
+    if (snapshot.ok) {
+      // 跨进程的“间隙”不是本进程停顿：不得再产生新的 deadman 告警/状态。
+      expect(snapshot.value.alerts.filter((alert) => alert.kind === "deadman" && alert.status === "open")).toHaveLength(0);
+      expect(snapshot.value.health.deadman).toBe(false);
+      expect(snapshot.value.health.lastTickAt).toBe(new Date(clock.now()).toISOString());
+    }
+    expect(watchdog.watchdog.getState(workspace.id).deadmanAt).toBeNull();
+    expect(watchdog.watchdog.listAlerts(workspace.id).find((alert) => alert.id === staleAlert.id)?.status).toBe("resolved");
+    restarted.close();
+  });
+
+  it("clears deadman and resolves deadman alerts after the heartbeat recovers", () => {
+    const { workspace, clock, watchdog } = setup(async () => ({ summary: "ok" }));
+    watchdog.tick(clock.now());
+    clock.advance(3 * 60_000);
+    watchdog.tick(clock.now());
+    const during = watchdog.getSnapshot(workspace.id);
+    expect(during.ok).toBe(true);
+    expect(during.ok && during.value.health.deadman).toBe(true);
+
+    clock.advance(30_000);
+    watchdog.tick(clock.now());
+    const after = watchdog.getSnapshot(workspace.id);
+    expect(after.ok).toBe(true);
+    if (after.ok) {
+      expect(after.value.health.deadman).toBe(false);
+      expect(after.value.alerts.filter((alert) => alert.kind === "deadman" && alert.status === "open")).toHaveLength(0);
+    }
+  });
+
   it("repairs a dropped watchdog table without touching kernel tables", async () => {
     const { store, workspace, watchdog } = setup(async () => ({ summary: "ok" }));
     const task = createTask(store, workspace.id, "schema-repair");
@@ -477,6 +527,50 @@ describe("t144 watchdog service", () => {
     expect(watchdog.watchdog.isCooling("p1", "m1", new Date(clock.now()).toISOString())).toBe(true);
     expect(watchdog.watchdog.listHandoffs(workspace.id).length).toBeGreaterThanOrEqual(1);
     expect(watchdog.watchdog.listInterventions(workspace.id).some((item) => item.level === "fallback")).toBe(true);
+  });
+
+  it("recognizes an unstructured LLM 429 error (errorCode=INTERNAL) and falls back", async () => {
+    let calls = 0;
+    const seenModels: Array<string | null> = [];
+    const executor: RunExecutor = async (ctx) => {
+      calls += 1;
+      seenModels.push(ctx.run.modelProfileId ?? null);
+      if (calls === 1) {
+        // 真实 OpenAiClient 在修复前正是这种形态：Error 无 code，message 带 HTTP 429。
+        throw new Error('LLM 429: {"error":{"message":"rate limited"}}');
+      }
+      return { summary: "fallback-done" };
+    };
+    const { store, workspace, agent, clock, kernel, watchdog } = setup(executor);
+    const provider = defaultProviderProfile(
+      { baseUrl: "https://example.test/v1", baseUrlEnv: "", apiKey: "test", apiKeyEnv: "" },
+      "p1",
+      "Provider 1",
+    );
+    const m1 = defaultModelProfile("m1", "p1");
+    const m2 = defaultModelProfile("m2", "p1");
+    store.saveLlmSettings({
+      ...store.getLlmSettings(),
+      providers: [provider],
+      models: [m1, m2],
+      model: m1.id,
+      mock: true,
+    });
+    expect(
+      watchdog.setFallbackChain({ workspaceId: workspace.id, agentId: agent.id, models: [m2.id] }).ok,
+    ).toBe(true);
+
+    const task = createTask(store, workspace.id, "unstructured-quota-fallback");
+    kernel.startTask(task.id);
+    await waitFor(() => store.getTask(task.id)?.status === "done");
+    expect(calls).toBe(2);
+    expect(seenModels[1]).toBe(m2.id);
+    expect(watchdog.watchdog.isCooling("p1", "m1", new Date(clock.now()).toISOString())).toBe(true);
+    expect(
+      watchdog.watchdog
+        .listInterventions(workspace.id)
+        .some((item) => item.level === "fallback"),
+    ).toBe(true);
   });
 
   it("escalates after two real 429s and writes provider-wide '*' cooldown", async () => {

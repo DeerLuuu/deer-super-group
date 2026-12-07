@@ -80,6 +80,8 @@ export class WatchdogService {
   private disposed = false;
   private lastTickMs = 0;
   private lastPatrolMs = 0;
+  /** 本进程是否已经 tick 过（fake clock 从 0 开始时 lastTickMs>0 不能作为判据）。 */
+  private hasTicked = false;
 
   constructor(options: WatchdogServiceOptions) {
     this.store = options.store;
@@ -111,6 +113,9 @@ export class WatchdogService {
       const timer = setInterval(() => this.tick(), this.tickIntervalMs);
       (timer as unknown as { unref?: () => void }).unref?.();
       this.timer = timer;
+      // 启动即建立本进程心跳：既让健康面板立刻拿到真实的 lastTickAt，
+      // 也在首次 tick 的“进程内基准”就绪后清掉上次会话遗留的 deadman。
+      this.tick();
     }
   }
 
@@ -247,8 +252,19 @@ export class WatchdogService {
   }
 
   private recordProviderFailure(run: Run, task: Task): void {
-    const code = (run.errorCode ?? "").toLowerCase();
-    if (!/(rate_limit|quota|quota_exceeded|429|1308)/.test(code)) return;
+    // 兼容两类错误形态：
+    // - 结构化错误码（PROVIDER_RATE_LIMIT / PROVIDER_QUOTA / ...）；
+    // - 旧客户端/第三方 executor 只留下 `LLM 429: {...}` 的 message。
+    // 只匹配 run.errorCode 会在真实 429 上失效（errorCode=INTERNAL），
+    // 导致冷却、fallback 与告警全部不触发。
+    const signal = `${run.errorCode ?? ""} ${run.error ?? ""}`.toLowerCase();
+    if (
+      !/(rate_limit|rate limit|quota|quota_exceeded|429|1308|too many requests|resource[_ ]exhausted)/.test(
+        signal,
+      )
+    ) {
+      return;
+    }
     if (this.providerFailureHandled.has(run.id)) return;
     this.providerFailureHandled.add(run.id);
     const settings = this.store.getLlmSettings();
@@ -596,10 +612,15 @@ export class WatchdogService {
   tick(nowMs = this.clock.now()): void {
     if (this.disposed) return;
     const workspaces = this.store.listWorkspaces();
+    // lastTickMs 是“本进程内”上一 tick。首次 tick 前它为 0：此时的 lastTickAt 来自
+    // 上一次会话，不能当作进程内停顿，否则每次重启都会误报 deadman（见 issue：42 条
+    // 永不消失的“看门狗心跳中断”）。
+    const hasInProcessBaseline = this.hasTicked;
     for (const workspace of workspaces) {
       if (!this.enabled(workspace.id)) continue;
       const state = this.watchdog.getState(workspace.id);
-      if (state.lastTickAt) {
+      let deadmanRaised = false;
+      if (hasInProcessBaseline && state.lastTickAt) {
         const gap = nowMs - Date.parse(state.lastTickAt);
         if (gap > this.tickIntervalMs * 2) {
           this.createAlert({
@@ -616,9 +637,20 @@ export class WatchdogService {
             lastTickAt: state.lastTickAt,
             gapMs: gap,
           });
+          deadmanRaised = true;
         }
       }
       this.watchdog.markTick(workspace.id, new Date(nowMs).toISOString());
+      if (!deadmanRaised && state.deadmanAt) {
+        // 心跳已恢复：清 deadman 标记并自动 resolve 遗留的 deadman 告警，
+        // 避免“需要我处理”被历史重启告警永久占满。
+        this.watchdog.clearDeadman(workspace.id);
+        this.watchdog.resolveAlertsForWorkspaceKind(workspace.id, "deadman");
+        this.watchdog.appendEvent("watchdog.recovered", "workspace", workspace.id, {
+          workspaceId: workspace.id,
+          recoveredFrom: state.deadmanAt,
+        });
+      }
       for (const task of this.store.listTasks(workspace.id)) {
         if (task.status === "running") {
           const run = this.store
@@ -629,6 +661,7 @@ export class WatchdogService {
       }
     }
     this.lastTickMs = nowMs;
+    this.hasTicked = true;
   }
 
   patrol(nowMs = this.clock.now()): void {

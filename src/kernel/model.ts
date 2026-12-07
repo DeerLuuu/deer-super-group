@@ -139,6 +139,62 @@ function toWireMessage(message: LlmMessage): Record<string, unknown> {
   return { role: message.role, content: message.content ?? "" };
 }
 
+/**
+ * 将 provider 的 HTTP 失败映射成带稳定 code 的错误。
+ *
+ * 关键：429 / quota（含 GLM `code 1308`）必须带 `PROVIDER_RATE_LIMIT` /
+ * `PROVIDER_QUOTA` code，内核的 `classifyRunError` 与 Watchdog 的
+ * `recordProviderFailure` 才能触发冷却、fallback 和告警；否则会被当作
+ * `INTERNAL`，同一个已被限流的模型会被反复重试。
+ */
+export function classifyLlmHttpError(
+  status: number,
+  body: string,
+): { code: string; retryable: boolean } {
+  let payload: unknown = null;
+  try {
+    payload = JSON.parse(body);
+  } catch {
+    payload = null;
+  }
+  const record =
+    payload && typeof payload === "object" ? (payload as Record<string, unknown>) : null;
+  const nested =
+    record?.error && typeof record.error === "object"
+      ? (record.error as Record<string, unknown>)
+      : null;
+  const rawCode = nested?.code ?? record?.code;
+  const messages = [nested?.message, record?.message, body]
+    .filter((value): value is string => typeof value === "string")
+    .join(" ")
+    .toLowerCase();
+  if (
+    String(rawCode) === "1308" ||
+    /quota|resource[_ ]exhausted|5\s*小时|5-hour usage/.test(messages)
+  ) {
+    return { code: "PROVIDER_QUOTA", retryable: true };
+  }
+  if (status === 429 || /rate.?limit|too many requests/.test(messages)) {
+    return { code: "PROVIDER_RATE_LIMIT", retryable: true };
+  }
+  if (status === 401 || status === 403) return { code: "PROVIDER_AUTH", retryable: false };
+  if (status === 408 || status >= 500) return { code: "PROVIDER_UNAVAILABLE", retryable: true };
+  return { code: "PROVIDER_HTTP_ERROR", retryable: false };
+}
+
+export function createLlmHttpError(status: number, body: string): Error {
+  const { code, retryable } = classifyLlmHttpError(status, body);
+  const error = new Error(`LLM ${status}: ${body.slice(0, 500)}`) as Error & {
+    code: string;
+    retryable: boolean;
+    status: number;
+  };
+  error.code = code;
+  error.retryable = retryable;
+  error.status = status;
+  return error;
+}
+
 export class OpenAiClient implements LlmClient {
   constructor(
     private readonly baseUrl: string,
@@ -178,7 +234,7 @@ export class OpenAiClient implements LlmClient {
 
     if (!response.ok) {
       const body = await response.text().catch(() => "");
-      throw new Error(`LLM ${response.status}: ${body.slice(0, 500)}`);
+      throw createLlmHttpError(response.status, body);
     }
     if (!response.body) throw new Error("LLM response has no body");
 
