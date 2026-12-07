@@ -124,6 +124,34 @@ describe("t550 DockShellV2 active group / close", () => {
     act(() => renderer.unmount());
   });
 
+  it("keeps the panel open when onPanelClose returns false (planDraft dirty cancel)", async () => {
+    const { renderer, onPanelClose, ref } = await renderShell();
+    onPanelClose.mockReturnValue(false);
+    const closeButton = renderer.root
+      .findAllByType("button")
+      .find((node: any) => node.props.className === "docktree-group-close" && node.props["aria-label"] === "关闭对话");
+    expect(closeButton).toBeTruthy();
+    await act(async () => {
+      closeButton!.props.onClick();
+      await Promise.resolve();
+    });
+    expect(onPanelClose).toHaveBeenCalledTimes(1);
+    expect(ref.current?.getOpenPanelKeys()).toContain("chat");
+    act(() => renderer.unmount());
+  });
+
+  it("reports the next active panel to App after the active panel is closed", async () => {
+    const { renderer, ref, onActive } = await renderShell();
+    await act(async () => {
+      ref.current?.closeActivePanel();
+      await Promise.resolve();
+    });
+    // chat 关闭后主组 active 变成 tasks；App 的 activePanelKey/hash 必须跟着走。
+    expect(onActive).toHaveBeenCalledWith("tasks");
+    expect(ref.current?.getOpenPanelKeys()).not.toContain("chat");
+    act(() => renderer.unmount());
+  });
+
   it("finds real adjacent groups along split axes/parent chain", () => {
     const nested: DockLayout = {
       schema: "deer.dock.layout",

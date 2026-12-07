@@ -1,7 +1,7 @@
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import type { PanelKey } from "./panelRegistry";
 import { PANEL_DEFS } from "./panelRegistry";
-import { defaultLayout, countGroups, listGroups, listPanels, openPanelInLayout, validateLayout } from "./layoutModel";
+import { defaultLayout, countGroups, listGroups, listPanels, openPanelInLayout, splitPanelInLayout, validateLayout } from "./layoutModel";
 import { clampGroups, clearV2Store } from "./layoutOps";
 import { loadV2Store,
   reduceDock,
@@ -174,6 +174,46 @@ describe("reduceDock 命令矩阵", () => {
 // ---------------------------------------------------------------------------
 // maxGroups 裁剪
 // ---------------------------------------------------------------------------
+
+describe("maxGroups 降低/重载不丢布局", () => {
+  function sevenGroupLayout(): DockLayout {
+    let layout = defaultLayout("wide");
+    for (const key of ["gitGraph", "mergeQueue", "runs", "polls", "settings"] as const) {
+      layout = openPanelInLayout(layout, key);
+    }
+    for (const key of ["tasks", "mailbox", "board", "gitGraph", "mergeQueue"] as const) {
+      layout = splitPanelInLayout(layout, key, "right", 8);
+    }
+    expect(countGroups(layout.root)).toBe(7);
+    expect(validateLayout(layout, { maxGroups: 8 })).toEqual([]);
+    return layout;
+  }
+
+  it("loadV2Store accepts a 7-group layout saved while maxDockGroups=8", () => {
+    const layout = sevenGroupLayout();
+    withLocalStorage(() => {
+      expect(
+        saveV2Store("ws-max8", {
+          schema: "deer.dock.layout",
+          version: 2,
+          updatedAt: new Date().toISOString(),
+          variants: { wide: layout },
+          activePanel: "chat",
+        }),
+      ).toBe(true);
+      const loaded = loadV2Store("ws-max8");
+      expect(loaded?.variants.wide).toBeTruthy();
+      expect(countGroups(loaded!.variants.wide!.root)).toBe(7);
+    });
+  });
+
+  it("a non-split command does not collapse existing groups after lowering maxGroups", () => {
+    const layout = sevenGroupLayout();
+    const result = reduceDock(layout, { type: "activate", panel: "chat" }, { maxGroups: 6 });
+    expect(countGroups(result.layout.root)).toBe(7);
+    expect(validateLayout(result.layout, { maxGroups: 8 })).toEqual([]);
+  });
+});
 
 describe("clampGroups 裁剪", () => {
   it("超过上限的多余组并入 active group 直到 ≤ limit", () => {

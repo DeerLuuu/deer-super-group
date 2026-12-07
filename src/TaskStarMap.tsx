@@ -377,10 +377,16 @@ export default function TaskStarMap({
   const [layoutStale, setLayoutStale] = useState(false);
 
   // S08：图模型单一事实源（内容键驱动 memo：同内容刷新零重算）。
+  // 坐标只由 id/dependsOn/createdAt 决定，但节点渲染/过滤/归属还读
+  // status/title/ownerId/description；这些字段变化必须让 buildGraph 产出新的
+  // task 引用，否则星图颜色/标签/过滤/归属会停在旧值直到面板重挂载。
   const modelKey = useMemo(
     () =>
       tasks
-        .map((task) => `${task.id}:${task.dependsOn.join(",")}:${task.createdAt}`)
+        .map(
+          (task) =>
+            `${task.id}:${task.dependsOn.join(",")}:${task.createdAt}:${task.status}:${task.title}:${task.ownerId ?? ""}:${task.description ?? ""}`,
+        )
         .join("|"),
     [tasks],
   );

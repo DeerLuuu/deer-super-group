@@ -300,6 +300,39 @@ describe("t419 G6 星图单击/双击语义", () => {
     await act(async () => renderer!.unmount());
   });
 
+  it("任务状态/标题更新后无需重挂载即可刷新节点（modelKey 覆盖渲染字段）", async () => {
+    let renderer: ReturnType<typeof create> | null = null;
+    const element = (tasks: Task[]) => (
+      <TaskStarMap
+        {...noopMap}
+        tasks={tasks}
+        agents={[owner]}
+        onSelect={() => {}}
+        onOpen={() => {}}
+        onOpenTaskPage={() => {}}
+      />
+    );
+    await act(async () => {
+      renderer = create(element([taskA]));
+      await Promise.resolve();
+    });
+    const before = findNode(renderer!.root, "t1")!;
+    expect(String(before.props["aria-label"])).toContain("待运行");
+
+    await act(async () => {
+      (renderer as unknown as { update: (node: unknown) => void }).update(
+        element([{ ...taskA, status: "done", title: "新标题" }]),
+      );
+      await Promise.resolve();
+    });
+    const node = renderer!.root
+      .findAll((n) => Boolean(n.props["data-star-node"]))
+      .find((n) => String(n.props["aria-label"] ?? "").startsWith("新标题"));
+    expect(node).toBeTruthy();
+    expect(String(node!.props["aria-label"])).toContain("已交付");
+    await act(async () => renderer!.unmount());
+  });
+
   it("已移除底部 star-hint，保留 ? 帮助与 sr-only 状态", async () => {
     let renderer: ReturnType<typeof create> | null = null;
     await act(async () => {

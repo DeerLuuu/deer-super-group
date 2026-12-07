@@ -460,6 +460,24 @@ function scrollWithin(container: HTMLElement, target: HTMLElement) {
   container.scrollTop += delta;
 }
 
+/**
+ * 合并两次 turn 页（首次/刷新 + 更早分页）。按 turnId 去重，保留已加载的更早轮次；
+ * hasMore/nextBefore 以服务端最新页为准。
+ */
+function mergeChatTurnPages(
+  previous: ChatTurnHistoryPage,
+  next: ChatTurnHistoryPage,
+): ChatTurnHistoryPage {
+  const seen = new Set(next.turns.map((turn) => turn.turnId));
+  const turns = [...previous.turns.filter((turn) => !seen.has(turn.turnId)), ...next.turns];
+  turns.sort(
+    (left, right) =>
+      (left.startedAt ?? "").localeCompare(right.startedAt ?? "") ||
+      left.turnId.localeCompare(right.turnId),
+  );
+  return { ...next, turns };
+}
+
 export default function App() {
   "use no memo";
   const [workspaces, setWorkspaces] = useState<Workspace[]>([]);
@@ -535,6 +553,10 @@ export default function App() {
   const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const chatMessagesRef = useRef<ChatMessage[]>([]);
   chatMessagesRef.current = chatMessages;
+  // 消息分页与 turn 分页是两套游标：任一还有更早内容都应继续显示“加载更早”。
+  const [chatMessagesHasMore, setChatMessagesHasMore] = useState(false);
+  const chatMessagesHasMoreRef = useRef(false);
+  chatMessagesHasMoreRef.current = chatMessagesHasMore;
   // P0-4：Plan Draft 仅 session 内存；确认前不创建任务/事件。
   const [planSource, setPlanSource] = useState<PlanSource | null>(null);
   const [planDraft, setPlanDraft] = useState<PlanDraft | null>(null);
@@ -544,6 +566,8 @@ export default function App() {
   const [planConfirming, setPlanConfirming] = useState(false);
   const planConfirmKeyRef = useRef("");
   const planPreviewGateRef = useRef(new PlanPreviewGate());
+  /** 确认/取消流程主动关闭 planDraft 时跳过 onPanelClose 的 dirty 二次确认。 */
+  const planDraftClosingRef = useRef(false);
   const [chatBusyByAgent, setChatBusyByAgent] = useState<Record<string, boolean>>({});
   const chatBusyByAgentRef = useRef<Record<string, boolean>>({});
   const [chatAgentId, setChatAgentId] = useState<string | null>(
@@ -891,6 +915,7 @@ export default function App() {
     chatLoadSeqRef.current += 1;
     chatTurnsRequestRef.current += 1;
     setChatMessages([]);
+    setChatMessagesHasMore(false);
     setChatTurns(null);
     setChatTurnsLoading(false);
     setChatTurnsError(null);
@@ -1365,20 +1390,45 @@ export default function App() {
         }
         return null;
       });
+    const previousMessages = chatMessagesRef.current;
+    const previousHasMore = chatMessagesHasMoreRef.current;
+    // 多取 20 条 headroom：发送后刷新时不会把已加载的最早消息挤掉。
+    const requestedLimit =
+      previousMessages.length > 100 ? Math.min(500, previousMessages.length + 20) : 100;
     const [messages, contextSnapshot, turns] = await Promise.all([
-      chatMessagesRef.current.length > 100
-        ? window.deer.listChat(current.workspace.id, agent.id, {
-            limit: Math.min(500, chatMessagesRef.current.length),
-          })
+      previousMessages.length > 100
+        ? window.deer.listChat(current.workspace.id, agent.id, { limit: requestedLimit })
         : window.deer.listChat(current.workspace.id, agent.id),
       window.deer.getContext(current.workspace.id, agent.id, contextTaskId ?? undefined),
       turnsPromise,
     ]);
     if (loadSeq !== chatLoadSeqRef.current || chatAgentIdRef.current !== agent.id) return;
-    setChatMessages(messages);
+    // 同一 agent 的增量刷新保留已加载的完整历史；clear/compact 后页更短，走整表替换。
+    const preserveHistory =
+      previousMessages.length > 0 &&
+      previousMessages[0]?.agentId === agent.id &&
+      messages.length > 0 &&
+      messages.length >= previousMessages.length;
+    setChatMessages((previous) => {
+      if (!preserveHistory) return messages;
+      const fetchedIds = new Set(messages.map((message) => message.id));
+      const oldestFetched = messages[0]!;
+      const keptPrefix = previous.filter(
+        (message) =>
+          !fetchedIds.has(message.id) &&
+          (message.createdAt < oldestFetched.createdAt ||
+            (message.createdAt === oldestFetched.createdAt && message.id < oldestFetched.id)),
+      );
+      return keptPrefix.length ? [...keptPrefix, ...messages] : messages;
+    });
+    setChatMessagesHasMore(preserveHistory ? previousHasMore : messages.length >= requestedLimit);
     setContext(contextSnapshot);
     if (requestId === chatTurnsRequestRef.current) {
-      setChatTurns(turns);
+      setChatTurns((previous) =>
+        preserveHistory && previous && turns
+          ? mergeChatTurnPages(previous, turns)
+          : turns,
+      );
       setChatTurnsError(null);
       setChatTurnsLoading(false);
       if (turns) chatTurnsToastRef.current = false;
@@ -1409,64 +1459,67 @@ export default function App() {
     const page = chatTurns;
     const agentId = chatAgentIdRef.current;
     if (!current || !agentId || chatTurnsLoading) return 0;
+    const messagesHasMore = chatMessagesHasMore;
+    const turnsHasMore = Boolean(page?.hasMore && page.nextBefore);
+    if (!messagesHasMore && !turnsHasMore) return 0;
     const oldest = chatMessages[0];
-    if (!page?.hasMore || !page.nextBefore || !oldest) {
-      if (page) setChatTurns((previous) => (previous ? { ...previous, hasMore: false, nextBefore: null } : previous));
-      return 0;
+    if (messagesHasMore && !oldest) {
+      setChatMessagesHasMore(false);
+      if (!turnsHasMore) return 0;
     }
     setChatTurnsLoading(true);
     setChatTurnsError(null);
     try {
-      const cursor = { createdAt: oldest.createdAt, id: oldest.id };
+      // 两套游标独立推进：消息页不再被 turn 页的 hasMore/nextBefore 卡死。
+      // 消息页保持 20 条/次（t477 的滚动保持按该步长设计），turn 页仍按 200 条窗口。
+      const MESSAGE_PAGE = 20;
+      const messagePagePromise =
+        messagesHasMore && oldest
+          ? window.deer.listChat(current.workspace.id, agentId, {
+              limit: MESSAGE_PAGE,
+              before: { createdAt: oldest.createdAt, id: oldest.id },
+            })
+          : Promise.resolve([] as ChatMessage[]);
+      const turnPagePromise =
+        turnsHasMore && page?.nextBefore
+          ? window.deer.getChatTurns(current.workspace.id, agentId, {
+              limit: 20,
+              before: page.nextBefore,
+            })
+          : Promise.resolve(null);
       const [earlierMessages, earlier] = await Promise.all([
-        window.deer.listChat(current.workspace.id, agentId, { limit: 20, before: cursor }),
-        window.deer.getChatTurns(current.workspace.id, agentId, {
-          limit: 20,
-          before: page.nextBefore,
-        }),
+        messagePagePromise,
+        turnPagePromise,
       ]);
       if (chatAgentIdRef.current !== agentId) return 0;
       const knownMessageIds = new Set(chatMessages.map((message) => message.id));
       const insertedMessages = earlierMessages.filter(
         (message) => !knownMessageIds.has(message.id),
       );
-      const loadedCount = insertedMessages.length;
-      if (loadedCount > 0) {
+      if (insertedMessages.length > 0) {
         setChatMessages((previous) => {
           const seen = new Set(previous.map((message) => message.id));
           const prefix = insertedMessages.filter((message) => !seen.has(message.id));
           return [...prefix, ...previous];
         });
-        setChatTurns((previous) => {
-          if (!previous) return earlier;
-          const seen = new Set(previous.turns.map((turn) => turn.turnId));
-          const merged = [
-            ...earlier.turns.filter((turn) => !seen.has(turn.turnId)),
-            ...previous.turns,
-          ];
-          return {
-            ...previous,
-            turns: merged,
-            hasMore: earlier.hasMore,
-            nextBefore: earlier.nextBefore,
-            truncated: previous.truncated || earlier.truncated,
-            generatedAt: earlier.generatedAt,
-          };
-        });
-      } else {
-        // 消息页空：不能只吞 turns 元数据，否则 ChatView 会一直显示"加载更早"。
+      }
+      if (earlier) {
         setChatTurns((previous) =>
-          previous ? { ...previous, hasMore: false, nextBefore: null } : previous,
+          previous ? mergeChatTurnPages(previous, earlier) : earlier,
         );
       }
-      return loadedCount;
+      if (messagesHasMore) {
+        // 服务端消息页满页说明可能还有更早消息；不足一页则消息侧到底。
+        setChatMessagesHasMore(earlierMessages.length >= 20);
+      }
+      return insertedMessages.length;
     } catch (error) {
       setChatTurnsError(errorText(error));
       return false;
     } finally {
       setChatTurnsLoading(false);
     }
-  }, [chatMessages, chatTurns, chatTurnsLoading]);
+  }, [chatMessages, chatMessagesHasMore, chatTurns, chatTurnsLoading]);
 
   const loadChatTrajectory = useCallback(async () => {
     const current = snapshotRef.current;
@@ -2129,6 +2182,7 @@ export default function App() {
     setPendingConfirm(null);
     setKernelAnnouncement(null);
     setChatMessages([]);
+    setChatMessagesHasMore(false);
     chatLiveStoresRef.current.clear();
     chatDraftsRef.current.clear();
     chatAgentIdRef.current = null;
@@ -2759,7 +2813,15 @@ export default function App() {
       setPlanSource(null);
       setPlanDraft(null);
       setPlanIssues([]);
-      if (activePanelKey === "planDraft") dockRef.current?.closeActivePanel();
+      if (activePanelKey === "planDraft") {
+        // state 更新尚未提交，onPanelClose 仍会读到旧 draft → 标记主动关闭以跳过二次确认。
+        planDraftClosingRef.current = true;
+        try {
+          dockRef.current?.closeActivePanel();
+        } finally {
+          planDraftClosingRef.current = false;
+        }
+      }
       openPanel("tasks");
       pushToast({
         kind: "success",
@@ -2782,18 +2844,29 @@ export default function App() {
   function handleCancelPlan() {
     if (!confirmPlanDraftLeave("cancel")) return;
     clearPlanDraftSession();
-    if (activePanelKey === "planDraft") dockRef.current?.closeActivePanel();
+    if (activePanelKey === "planDraft") {
+      planDraftClosingRef.current = true;
+      try {
+        dockRef.current?.closeActivePanel();
+      } finally {
+        planDraftClosingRef.current = false;
+      }
+    }
     openPanel("chat");
   }
 
   /** Dock 关闭：dirty 时确认；确认“关闭”会保留会话草案，可从 launcher 恢复。 */
-  function handlePlanDraftPanelClosed() {
-    if (!isPlanDraftDirty(planSource, planDraft)) return;
+  function handlePlanDraftPanelClosed(): boolean {
+    // 确认/取消已处理过草案（含用户确认），不要用 render 闭包里的旧 draft 再问一次。
+    if (planDraftClosingRef.current) return true;
+    if (!isPlanDraftDirty(planSource, planDraft)) return true;
     if (!window.confirm(planDraftLeaveMessage("close"))) {
+      // v2 渲染器会读取 false 并取消关闭；legacy 通过重开面板回到原状态。
       openPanel("planDraft");
-      return;
+      return false;
     }
     invalidatePlanPreview();
+    return true;
   }
 
   /**
@@ -3845,7 +3918,7 @@ export default function App() {
                       composerRef={chatComposerRef}
                       translateHistoryText={translateHistoryText}
                       translationRevision={translationRevision}
-                      historyHasMore={Boolean(chatTurns?.hasMore)}
+                      historyHasMore={chatMessagesHasMore || Boolean(chatTurns?.hasMore)}
                       historyLoading={chatTurnsLoading}
                       historyError={chatTurnsError}
                       historyLimit={normalizeChatHistoryLimit(
@@ -4010,6 +4083,7 @@ export default function App() {
     messages: snapshot.messages,
     selectedTask,
     selectedTaskId,
+    memberEditTarget,
     trace,
     busy,
     taskStatusFilter,
@@ -4037,6 +4111,7 @@ export default function App() {
     planError,
     planConfirming,
     chatMessages,
+    chatMessagesHasMore,
     chatTurnsByAssistant,
     chatTurnByUser,
     questionsByKey,
@@ -4054,6 +4129,7 @@ export default function App() {
     workspaceOverview: snapshot.workspace.overview,
     context,
     selectedMessageId,
+    mailboxReadIds,
     selectedBoard,
     pollIntent,
     watchdogSnapshot,
@@ -4419,6 +4495,7 @@ export default function App() {
         <div className="dock-host" ref={dockHostRef}>
           <PanelHostProvider renderRef={panelRenderRef} depsByKey={panelDepsByKey}>
             <DockShell
+              key={snapshot.workspace.id}
               ref={dockRef}
               workspaceId={snapshot.workspace.id}
               dockWidth={dockWidth}
@@ -4427,8 +4504,9 @@ export default function App() {
               initialPanelKey={bootPanel}
               onActivePanelChange={handleDockActivePanel}
               onPanelClose={(key) => {
-                if (key === "planDraft") handlePlanDraftPanelClosed();
+                if (key === "planDraft" && !handlePlanDraftPanelClosed()) return false;
                 if (key === "mergeQueue") setMergeQueueOpen(false);
+                return true;
               }}
               onNotify={(message) => pushToast({ kind: "success", message })}
             />

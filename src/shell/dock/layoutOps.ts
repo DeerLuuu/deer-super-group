@@ -15,6 +15,7 @@
 
 import { PANEL_DEFS, type PanelKey } from "./panelRegistry";
 import {
+  MAX_GROUPS,
   activatePanelInLayout,
   closePanelInLayout,
   countGroups,
@@ -214,18 +215,25 @@ export function reduceDock(
   }
 
   // maxGroups 裁剪 + normalize + 出口断言（守恒不变量）。
+  // 上限降低时已存在的分栏保留（docs/team/dock-max-groups.md §4）：只在布局本来
+  // 不超限时才裁掉命令造成的超额组，避免一次 activate 就把 7 组并成 6 组。
   // 引用不变优化：布局与根节点均未变时保持原引用（调用方可据此 no-op）。
-  const candidate = clampGroups(normalizeLayout(next), context.maxGroups);
+  const normalized = normalizeLayout(next);
+  const limit = effectiveMaxDockGroups(context.maxGroups, layout.variant);
+  const preserveAboveLimit = countGroups(layout.root) > limit;
+  const candidate = preserveAboveLimit ? normalized : clampGroups(normalized, context.maxGroups);
   const unchanged =
     next === layout &&
     JSON.stringify(candidate.root) === JSON.stringify(layout.root) &&
     candidate.variant === layout.variant;
   next = unchanged ? layout : candidate;
+  // 已超限的既有布局不因降低上限而裁剪；此处把不变量上限放宽到全局 MAX_GROUPS。
+  const invariantMaxGroups = preserveAboveLimit ? MAX_GROUPS : context.maxGroups;
   // t530 F2：生产环境也跑轻量不变量（panel 唯一 + 组数 + sizes 有限）；
   // 完整 validateLayout 仅开发期（性能考虑，见 docs §F2）。
-  assertLightweightInvariants(next, context.maxGroups);
+  assertLightweightInvariants(next, invariantMaxGroups);
   if (process.env.NODE_ENV !== "production") {
-    const issues = validateLayout(next, { maxGroups: context.maxGroups });
+    const issues = validateLayout(next, { maxGroups: invariantMaxGroups });
     if (issues.length > 0) {
       throw new Error(
         `reduceDock invariant violated: ${command.type} ${JSON.stringify(issues)}`,
@@ -374,7 +382,12 @@ export function loadV2Store(workspaceId: string): DockLayoutStore | null {
       if (layout.variant !== variant) {
         throw new Error(`variant mismatch: ${variant} != ${layout.variant}`);
       }
-      const issues = validateLayout(layout, { variant: variant as DockVariant });
+      // 用全局上限校验存档：用户的 maxDockGroups 可能设为 7/8，不能按默认 6
+      // 判定“损坏”并删除整份布局（曾导致 7 组分栏重载后回默认 2 组）。
+      const issues = validateLayout(layout, {
+        variant: variant as DockVariant,
+        maxGroups: MAX_GROUPS,
+      });
       if (issues.length > 0) throw new Error(`invalid layout: ${issues[0]?.code}`);
     }
     return parsed;
@@ -442,7 +455,8 @@ export function switchVariant(
       };
   const restored = nextStore.variants[nextVariant];
   return {
-    layout: restored ? clampGroups(normalizeLayout(restored)) : defaultLayout(nextVariant),
+    // 断点切换恢复存档同样不按当前上限裁剪（保留用户既有分栏）。
+    layout: restored ? normalizeLayout(restored) : defaultLayout(nextVariant),
     store: nextStore,
     savedPrevious: true,
   };
@@ -491,7 +505,8 @@ export function useDockLayoutController(options: UseDockLayoutOptions): DockLayo
   const [layout, setLayout] = useState<DockLayout>(() => {
     const store = loadV2Store(workspaceId);
     const restored = store?.variants[variant];
-    return restored ? clampGroups(normalizeLayout(restored)) : defaultLayout(variant);
+    // 恢复存档不按当前 maxGroups 裁剪：已存在的分栏保留，只拒绝继续新增拆分。
+    return restored ? normalizeLayout(restored) : defaultLayout(variant);
   });
   const layoutRef = useRef(layout);
   layoutRef.current = layout;

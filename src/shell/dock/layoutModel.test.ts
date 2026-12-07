@@ -413,6 +413,16 @@ describe("layoutModel 操作", () => {
     expect(countGroups(splitPanelInLayout(single, "team", "right").root)).toBe(1);
   });
 
+  it("splits the root group when the layout has only one group", () => {
+    // 把 team 并入主组后只剩一个 root group（v2 常见状态）。
+    const merged = movePanelInLayout(defaultLayout("wide"), "team", "chat", "center");
+    expect(countGroups(merged.root)).toBe(1);
+    const split = splitPanelInLayout(merged, "chat", "right");
+    expect(countGroups(split.root)).toBe(2);
+    expect(listGroups(split.root).some((group) => group.panels.includes("chat"))).toBe(true);
+    expect(validateLayout(split)).toEqual([]);
+  });
+
   it("move center 并入目标组", () => {
     const base = defaultLayout("wide");
     const moved = movePanelInLayout(base, "team", "chat", "center");

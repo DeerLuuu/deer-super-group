@@ -456,13 +456,14 @@ export default function CanvasArtifact({
     if (target.closest("button, .canvas-detail, .canvas-toolbar, .canvas-legend, .canvas-focusbar")) {
       return;
     }
-    const rect = event.currentTarget.getBoundingClientRect();
+    // startX/Y 与后续 pointermove 的 clientX/Y 必须同坐标系；若这里减 rect.left，
+    // 只要画布不在页面 (0,0)，拖拽阈值会在 0px 位移时误判为 moved，空白点击失效。
     dragRef.current = {
       active: true,
       moved: false,
       pointerId: event.pointerId,
-      startX: event.clientX - rect.left,
-      startY: event.clientY - rect.top,
+      startX: event.clientX,
+      startY: event.clientY,
       lastX: event.clientX,
       lastY: event.clientY,
     };

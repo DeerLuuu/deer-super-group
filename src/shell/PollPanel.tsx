@@ -361,7 +361,16 @@ function PollDetail({
   }
 
   return (
-    <article className="poll-article" aria-labelledby={`poll-title-${poll.id}`}>
+    <article
+      className="poll-article"
+      aria-labelledby={`poll-title-${poll.id}`}
+      onKeyDown={(event) => {
+        if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
+          event.preventDefault();
+          if (canVote && !busy) void submit();
+        }
+      }}
+    >
       <header className="poll-detail-head">
         <div>
           <h3 id={`poll-title-${poll.id}`}>{poll.title}</h3>
@@ -431,7 +440,7 @@ function PollDetail({
             弃权
           </button>
         )}
-        <span className="muted">Ctrl/⌘ + Enter 提交；Esc 关闭弹窗</span>
+        <span className="muted">Ctrl/⌘ + Enter 提交投票</span>
       </div>
 
       <PollResults poll={poll} />
@@ -535,6 +544,9 @@ function CreatePollModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  // state 更新是异步的；按住 Ctrl+Enter 时 keydown 会重复触发，必须同步上锁，
+  // 否则 createPoll 会并发创建多条同内容投票。
+  const submitLockRef = useRef(false);
 
   function updateOption(index: number, patch: Partial<(typeof optionRows)[number]>) {
     setDirty(true);
@@ -552,6 +564,8 @@ function CreatePollModal({
   }
 
   async function submit() {
+    if (submitLockRef.current) return;
+    submitLockRef.current = true;
     setBusy(true);
     setError(null);
     try {
@@ -585,6 +599,7 @@ function CreatePollModal({
       setError(text);
       onError(text);
     } finally {
+      submitLockRef.current = false;
       setBusy(false);
     }
   }
