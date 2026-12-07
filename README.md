@@ -8,9 +8,9 @@
 
 Electron + React + TypeScript，所有状态落在本地 SQLite；不配置 API Key 也能用 Mock 模型跑通「拆任务 → 运行 → 评审 → 交付」完整闭环。
 
-![DeerSuperGroup UI](docs/ui-preview.png)
+![DeerSuperGroup 任务工作区](docs/ui-preview.png)
 
-![Chat and context](docs/chat-preview.png)
+<sub>任务工作区：左侧任务列表，右侧概览 / 运行 / 评审 / Git / 历史；顶部是工作流阶段与「需要我处理」。</sub>
 
 ---
 
@@ -50,6 +50,10 @@ Electron + React + TypeScript，所有状态落在本地 SQLite；不配置 API 
 - `reasoning_content`（DeepSeek 思考）流式展示在可折叠的「深度思考」面板，并可机翻为中文。
 - Markdown（GFM）渲染：标题、列表、代码块、表格、引用、链接；原始 HTML 一律丢弃防注入。
 
+![Router 对话](docs/chat-preview.png)
+
+<sub>Router 对话：流式回复、Markdown、上下文入口与「从这段对话规划」。</sub>
+
 **工作台 UI**
 - Dock 布局：对话 / 任务 / 团队 / 邮箱 / 记忆等主面板 + 运行 / 投票 / 看门狗 / 上下文 / 版本图 / 合并队列 / 计划草案 / 控制台等辅助面板，可拖动拆分、合并、调整分栏，按工作区与断点记忆。
 - 任务星图：无限画布，拖动平移、滚轮缩放、一键适应，单击看概览、双击打开任务工作区。
@@ -57,12 +61,20 @@ Electron + React + TypeScript，所有状态落在本地 SQLite；不配置 API 
 - 命令面板（Ctrl/⌘+K）：搜索任务、成员、邮件、记忆，或执行导航/新建/面板/Git 命令。
 - 首次使用引导、错误恢复条、需要我处理清单、工作流阶段栏。
 
+![团队驾驶舱与任务星图](docs/team-preview.png)
+
+<sub>团队驾驶舱：交付进度、成员与任务星图（依赖边 + 状态颜色，可缩放/平移/按成员过滤）。</sub>
+
 **协作与记忆**
 - 邮箱：线程化收发，未读跟踪，成员与 Router 互通。
 - 黑板：fact / decision / question / warning / artifact / link，支持置顶、复核、TTL、提升为决策、归档审批。
 - 备忘录：成员私有的 lesson / failure / shortcut / preference，只有所属成员能检索。
 - 团队投票：单选/多选、上限、`>N` / 多数 / 比例阈值、投票门槛、截止时间、改票与关闭审计。
 - 记忆检索：FTS5 + LIKE 兜底，带置信度、新鲜度、置顶/复核加权与 token 预算。
+
+![邮箱](docs/mailbox-preview.png)
+
+<sub>邮箱：线程列表、未读标记、成员过滤与线程回复。</sub>
 
 **质量门禁**
 - 行级评审：diff 浏览、行级评论、blocker/建议、thread 解决/重开、评审人分配/替换、待评审决定版本化。
@@ -158,7 +170,7 @@ pnpm start -- --disable-gpu --no-sandbox
 1. **打开工作区**：选择任意项目文件夹。应用会自动创建常驻 `Router` 并生成工作区概述（概述可关）。
 2. **创建成员**：到「团队」点「+ 新建成员」（或首次使用卡片），填写名称、角色、模型、权限、系统提示词、人格与 `AGENTS.md`。
 
-   ![Member editor](docs/member-preview.png)
+   ![成员编辑](docs/member-preview.png)
 3. **规划任务**：在「对话」里描述目标，点「从这段对话规划」；或在任务页点「规划任务」。
    - Router 先给出**计划草案**（任务、负责人、依赖、优先级、验收标准）；
    - 草案里可编辑、校验（环依赖、负责人越界、数量上限等），确认后一次性创建任务 DAG。
@@ -186,7 +198,7 @@ pnpm start -- --disable-gpu --no-sandbox
 5. 点「获取模型列表」（同时是一次连接测试），把需要的模型加入「已添加的模型」；
 6. 选默认模型，保存。
 
-![Model profiles](docs/models-preview.png)
+![模型设置](docs/models-preview.png)
 
 ### 多供应商与单模型参数
 
@@ -266,6 +278,10 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 - **评审门禁**：任务评审模式 `required / advisory / off`；required 时 blocker 未解决或未批准一律不允许合并。
 - **合并队列**：入队 → 批准/豁免检查 → 串行合并 → 冲突自动开修复任务 → 可恢复；head 变化会让批准失效并回到等待检查/评审（取决于是否要求批准）。
 
+![版本图与工作区](docs/git-preview.png)
+
+<sub>版本图：提交历史、分支、工作区变更与 diff；支持暂存、提交、生成 .gitignore 与跳转评审。</sub>
+
 ---
 
 ## 记忆系统
@@ -274,6 +290,10 @@ DEEPSEEK_BASE_URL=https://api.deepseek.com/v1
 - **备忘录**（成员私有）：lesson / failure / shortcut / preference，**只有所属成员**能检索与写入。
 - **任务摘要**：`task.complete` 写入结构化摘要（changes / files / tests / decisions / risks / openQuestions），任务完成与 Run 收尾不会互相覆盖。
 - **检索**：FTS5 索引 + LIKE 兜底；带置信度、新鲜度、置顶/复核加权与 token 预算；Agent 通过 `memory.search` / `memory.context` / `memory.memo.write` / `memory.board.list` / `memory.board.post` 使用。
+
+![记忆黑板](docs/memory-preview.png)
+
+<sub>记忆：黑板按领域分组，支持事实/决策/问题/警告、置顶、复核、TTL 与归档审批。</sub>
 
 ---
 
