@@ -284,7 +284,16 @@ function remove(name) {
   try {
     run(["branch", "-d", branch], { stdio: "inherit" });
   } catch {
-    console.warn(`[branch] 本地分支 ${branch} 未删除（可能尚未合并）。`);
+    // 通过 PR squash 合并的分支在本地看是“未合并”（squash 后 commit 不同），
+    // 但远端分支已删除/已合并；此时允许用 -D 删除本地残留。
+    const remoteName = run(["remote"]).split("\n")[0]?.trim() || "origin";
+    const remoteBranches = run(["branch", "-r", "--list", `${remoteName}/${branch}`]);
+    if (remoteBranches) {
+      console.warn(`[branch] 本地分支 ${branch} 未删除（可能尚未合并到 ${remoteName}/main）。`);
+    } else {
+      run(["branch", "-D", branch], { stdio: "inherit" });
+      console.log(`[branch] 远端分支已删除，清理本地分支 ${branch}（squash 合并）。`);
+    }
   }
   console.log(`\n[branch] 已移除 ${name}`);
 }

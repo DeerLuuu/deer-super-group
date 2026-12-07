@@ -5,8 +5,21 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import type { ChildProcess } from "node:child_process";
-import { ConsoleManager } from "./consoleManager.js";
+import {
+  ConsoleManager,
+  consoleDangerReasons,
+  consoleElevationReason,
+} from "./consoleManager.js";
 import type { ConsoleEvent, ConsoleSession } from "../../src/shared/console.js";
+
+// Windows 下子进程刚退出时文件句柄可能仍被占用；清理失败不应让用例失败。
+function removeRoot(root: string): void {
+  try {
+    rmSync(root, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  } catch {
+    /* best effort temp cleanup */
+  }
+}
 
 const cleanups: Array<() => void | Promise<void>> = [];
 afterEach(async () => {
@@ -35,7 +48,7 @@ function workspace(): { root: string; manager: ConsoleManager; workspaceId: stri
   });
   cleanups.push(async () => {
     await manager.closeAll();
-    rmSync(root, { recursive: true, force: true });
+    removeRoot(root);
   });
   return { root, manager, workspaceId: "ws-1" };
 }
@@ -197,7 +210,7 @@ function fakeManager(
   });
   cleanups.push(async () => {
     await manager.closeAll();
-    rmSync(root, { recursive: true, force: true });
+    removeRoot(root);
   });
   return {
     manager,
@@ -205,12 +218,42 @@ function fakeManager(
     root,
     stop: async () => {
       await manager.closeAll();
-      rmSync(root, { recursive: true, force: true });
+      removeRoot(root);
     },
   };
 }
 
 describe("t448 ConsoleManager limits/security/buffer", () => {
+  it("matches elevation/danger only at command-segment starts", () => {
+    // 普通文本参数里的 sudo/format 不应触发提权/破坏确认。
+    expect(consoleElevationReason("echo sudo")).toBeNull();
+    expect(consoleElevationReason("git log --grep sudo")).toBeNull();
+    expect(consoleElevationReason("sudo apt install x")).toBe("sudo");
+    expect(consoleElevationReason("C:\\Windows\\System32\\runas.exe /user:admin cmd")).toBe("runas.exe");
+    expect(consoleDangerReasons("pnpm format")).toEqual([]);
+    expect(consoleDangerReasons("echo format")).toEqual([]);
+    expect(consoleDangerReasons("format C:")).toContain("format");
+  });
+
+  it("uses windowsVerbatimArguments on win32 so quoted commands survive cmd.exe", () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "deer-console-quotes-"));
+    const child = new FakeChild(4242);
+    const spawnOptions: Array<Record<string, unknown>> = [];
+    const manager = new ConsoleManager({
+      workspaceRoot: () => root,
+      platform: "win32",
+      spawn: ((_file: string, _args: readonly string[], options: Record<string, unknown>) => {
+        spawnOptions.push(options);
+        return child as unknown as ChildProcess;
+      }) as never,
+    });
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const started = manager.start("ws-1", { command: 'node -e "console.log(42)"' });
+    expect(started.ok).toBe(true);
+    expect(spawnOptions[0]?.windowsVerbatimArguments).toBe(true);
+    child.emit("exit", 0, null);
+  });
+
   it("rejects elevation and requires a one-time token for destructive commands", () => {
     const { manager, spawned } = fakeManager();
     const elevation = manager.start("ws-1", { command: "sudo apt install x" });
@@ -311,6 +354,30 @@ describe("t448 ConsoleManager limits/security/buffer", () => {
     expect(execFileCalls.some((args) => args[0] === "taskkill" && args.includes("/F"))).toBe(true);
   });
 
+  it("stops a Windows cmd shell by killing the whole process tree immediately", async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), "deer-console-tree-"));
+    const child = new FakeChild(6161);
+    const execFileCalls: string[][] = [];
+    const manager = new ConsoleManager({
+      workspaceRoot: () => root,
+      platform: "win32",
+      limits: { killGraceMs: 5_000, batchMs: 2 },
+      spawn: (() => child as unknown as ChildProcess) as never,
+      execFile: ((file: string, args: string[]) => {
+        execFileCalls.push([file, ...args]);
+        // taskkill /T /F 会终止整棵树，shell 随即退出。
+        setTimeout(() => child.emit("exit", null, "SIGKILL"), 2);
+      }) as never,
+    });
+    cleanups.push(() => rmSync(root, { recursive: true, force: true }));
+    const started = manager.start("ws-1", { command: "pnpm dev" });
+    if (!started.ok) throw new Error("start failed");
+    expect(manager.stop("ws-1", started.value.id).ok).toBe(true);
+    await waitFor(() => manager.list("ws-1")[0]?.status === "stopped");
+    // 不能等 killGraceMs：立即以 /T 终止 cmd.exe 的子树。
+    expect(execFileCalls).toContainEqual(["taskkill", "/PID", "6161", "/T", "/F"]);
+  });
+
   it("force-kills a hung Windows child with taskkill after the grace period", async () => {
     const root = mkdtempSync(path.join(os.tmpdir(), "deer-console-hung-"));
     const child = new FakeChild(4242);
@@ -328,7 +395,7 @@ describe("t448 ConsoleManager limits/security/buffer", () => {
     });
     cleanups.push(async () => {
       await manager.closeAll();
-      rmSync(root, { recursive: true, force: true });
+      removeRoot(root);
     });
     const started = manager.start("ws-1", { command: "hung" });
     if (!started.ok) throw new Error("start failed");
