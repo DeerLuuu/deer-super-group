@@ -72,14 +72,30 @@ export class CommitGuard {
     if (status.code !== 0) {
       return { ok: false, blocked: true, reason: "cannot read git status", files: [] };
     }
-    const entries = status.stdout.split("\0").filter(Boolean);
+    const entries = status.stdout.split("\0");
     const files: string[] = [];
-    for (const entry of entries) {
-      const relative = entry.length > 3 ? entry.slice(3) : "";
+    for (let index = 0; index < entries.length; index += 1) {
+      const entry = entries[index];
+      if (!entry || entry.length < 4) continue;
+      const xy = entry.slice(0, 2);
+      const relative = entry.slice(3);
       if (!relative) continue;
-      files.push(relative);
-      const reason = this.checkPath(worktreePath, relative);
-      if (reason) return { ok: false, blocked: true, reason, files };
+      // porcelain v1 -z: rename/copy 的第二个 NUL 字段是“旧路径”，没有 XY 前缀。
+      // 不能对它再 slice(3)，否则 `.env` 会变成 `v`，敏感旧路径被漏检。
+      let oldPath: string | null = null;
+      if (xy[0] === "R" || xy[0] === "C") {
+        const next = entries[index + 1];
+        if (next) {
+          oldPath = next;
+          index += 1;
+        }
+      }
+      const candidates = oldPath && oldPath !== relative ? [relative, oldPath] : [relative];
+      for (const candidate of candidates) {
+        files.push(candidate);
+        const reason = this.checkPath(worktreePath, candidate);
+        if (reason) return { ok: false, blocked: true, reason, files };
+      }
     }
     return { ok: true, blocked: false, files };
   }

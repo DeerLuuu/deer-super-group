@@ -114,6 +114,21 @@ describe("t352 G1 — stage / unstage", () => {
     }
   });
 
+  it("unstages both the new and old path of a rename", async () => {
+    const dir = initRepo();
+    git(dir, ["mv", "README.md", "renamed.md"]);
+    const { service, workspaceId, close } = seedService(dir);
+    try {
+      const unstaged = await service.unstage(workspaceId, ["renamed.md"]);
+      expect(unstaged.ok).toBe(true);
+      expect(unstaged.value?.paths).toEqual(expect.arrayContaining(["README.md", "renamed.md"]));
+      // 只 reset 新路径会留下已暂存的 `D README.md`；两者都 reset 后暂存区应清空。
+      expect(git(dir, ["diff", "--cached", "--name-only"])).toBe("");
+    } finally {
+      close();
+    }
+  });
+
   it("rejects traversal, absolute and .git paths", async () => {
     const dir = initRepo();
     const { service, workspaceId, close } = seedService(dir);
@@ -225,6 +240,29 @@ describe("t352 G1 — commit", () => {
       expect(result.value?.branch).toBe("main");
       expect(git(dir, ["log", "-1", "--format=%s"])).toBe("chore: first commit");
     } finally {
+      close();
+    }
+  });
+
+  it("falls back to a temporary identity when the repo has no user.name/email", async () => {
+    const dir = tempDir("deer-write-noidentity-");
+    git(dir, ["init", "-b", "main"]);
+    writeFileSync(path.join(dir, "app.ts"), "export const x = 1;\n");
+    const { service, workspaceId, close } = seedService(dir);
+    const oldHome = process.env.HOME;
+    const oldProfile = process.env.USERPROFILE;
+    process.env.HOME = tempDir("deer-write-home-");
+    process.env.USERPROFILE = process.env.HOME;
+    try {
+      await service.stage(workspaceId, ["app.ts"]);
+      const result = await service.commitFiles(workspaceId, { title: "chore: no identity" });
+      expect(result.ok).toBe(true);
+      expect(git(dir, ["log", "-1", "--format=%an <%ae>"])).toContain("DeerSuperGroup Agent");
+    } finally {
+      if (oldHome === undefined) delete process.env.HOME;
+      else process.env.HOME = oldHome;
+      if (oldProfile === undefined) delete process.env.USERPROFILE;
+      else process.env.USERPROFILE = oldProfile;
       close();
     }
   });

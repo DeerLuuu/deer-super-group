@@ -12,7 +12,7 @@ import { CommitGuard } from "./commitGuard.js";
 import { WorktreeManager, worktreeLeaseToken } from "./worktreeManager.js";
 import { ChecksRunner } from "./checksRunner.js";
 import { MergeQueue, type QueueContext } from "./mergeQueue.js";
-import { commitAll, pushBranch, revParse } from "./branchOps.js";
+import { commitAll, pushBranch, resolveCommitIdentityEnv, revParse } from "./branchOps.js";
 import { pickProvider, compareUrl } from "./providers.js";
 import { emitGitEvent } from "./events.js";
 import type { CreatePrDraftInput, GitAiDraftKind } from "../shared/gitAi.js";
@@ -1005,16 +1005,36 @@ export class GitService {
       if (!safePaths) {
         return writeFail("GIT_WRITE_BAD_PARAM", "无效的文件路径（仅支持仓库内相对路径）");
       }
-      const output = await context.git.run(["reset", "--", ...safePaths], { cwd: context.root, timeoutMs: 30_000 });
+      // rename 的旧路径也是暂存区的一部分：只 reset 新路径会留下 `D oldPath`，
+      // 下一次提交会变成“删旧文件但不加新文件”的半重命名。这里按当前 status
+      // 把 R/C 的旧路径一并展开。
+      const status = await context.git.run(
+        ["status", "--porcelain", "-z", "--untracked-files=all", "--ignore-submodules=none"],
+        { cwd: context.root },
+      );
+      const renameOldPath = new Map<string, string>();
+      if (status.code === 0) {
+        for (const entry of this.parseStagedPaths(status.stdout)) {
+          if (entry.oldPath && entry.oldPath !== entry.path) renameOldPath.set(entry.path, entry.oldPath);
+        }
+      }
+      const expanded = new Set<string>();
+      for (const filePath of safePaths) {
+        const oldPath = renameOldPath.get(filePath);
+        if (oldPath) expanded.add(oldPath);
+        expanded.add(filePath);
+      }
+      const targetPaths = [...expanded];
+      const output = await context.git.run(["reset", "--", ...targetPaths], { cwd: context.root, timeoutMs: 30_000 });
       if (output.code !== 0) {
         return writeFail("GIT_WRITE_UNSTAGE_FAILED", output.stderr || "git reset 失败", true);
       }
       this.audit({
         aggregateId: workspaceId,
         type: "git.unstaged",
-        payload: { workspaceId, paths: safePaths, count: safePaths.length },
+        payload: { workspaceId, paths: targetPaths, count: targetPaths.length },
       });
-      return { ok: true, value: { paths: safePaths } };
+      return { ok: true, value: { paths: targetPaths } };
     });
   }
 
@@ -1064,9 +1084,13 @@ export class GitService {
         return writeFail("GIT_WRITE_GUARD_BLOCKED", `提交被安全守卫拒绝：${guardReason}`);
       }
       const message = body ? `${title}\n\n${body}` : title;
+      // 与任务 finalize 的 commitAll 对齐：无全局/仓库身份时使用临时身份，
+      // 避免新环境首次手动提交因 `Author identity unknown` 失败。
+      const identityEnv = await resolveCommitIdentityEnv(context.git, context.root);
       const output = await context.git.run(["commit", "--no-verify", "-m", message], {
         cwd: context.root,
         timeoutMs: 60_000,
+        env: identityEnv,
       });
       if (output.code !== 0) {
         return writeFail("GIT_WRITE_COMMIT_FAILED", output.stderr || "git commit 失败", true);

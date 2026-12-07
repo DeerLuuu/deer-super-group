@@ -21,6 +21,26 @@ export function parseNameStatus(raw: string): Array<{ status: string; path: stri
   return result;
 }
 
+/**
+ * 提交身份兜底：仓库/全局都没有 user.name/user.email 时，用临时 GIT_AUTHOR_*。
+ * 手动提交（commitFiles）与任务 finalize（commitAll）必须共用，否则新环境首次提交
+ * 会在 UI 里以英文 `Author identity unknown` 失败。
+ */
+export async function resolveCommitIdentityEnv(
+  git: GitExec,
+  cwd: string,
+): Promise<Record<string, string> | undefined> {
+  const configuredName = await git.run(["config", "--get", "user.name"], { cwd });
+  const configuredEmail = await git.run(["config", "--get", "user.email"], { cwd });
+  if (configuredName.code === 0 && configuredEmail.code === 0) return undefined;
+  return {
+    GIT_AUTHOR_NAME: "DeerSuperGroup Agent",
+    GIT_AUTHOR_EMAIL: "agent@deer.local",
+    GIT_COMMITTER_NAME: "DeerSuperGroup Agent",
+    GIT_COMMITTER_EMAIL: "agent@deer.local",
+  };
+}
+
 export async function commitAll(input: {
   git: GitExec;
   worktree: string;
@@ -31,17 +51,7 @@ export async function commitAll(input: {
   if (!guard.ok) return { ok: false, reason: guard.reason ?? "commit guard blocked" };
   const add = await input.git.run(["add", "-A"], { cwd: input.worktree });
   if (add.code !== 0) return { ok: false, reason: add.stderr || "git add failed" };
-  const configuredName = await input.git.run(["config", "--get", "user.name"], { cwd: input.worktree });
-  const configuredEmail = await input.git.run(["config", "--get", "user.email"], { cwd: input.worktree });
-  const identityEnv =
-    configuredName.code !== 0 || configuredEmail.code !== 0
-      ? {
-          GIT_AUTHOR_NAME: "DeerSuperGroup Agent",
-          GIT_AUTHOR_EMAIL: "agent@deer.local",
-          GIT_COMMITTER_NAME: "DeerSuperGroup Agent",
-          GIT_COMMITTER_EMAIL: "agent@deer.local",
-        }
-      : undefined;
+  const identityEnv = await resolveCommitIdentityEnv(input.git, input.worktree);
   const commit = await input.git.run(["commit", "--no-verify", "-m", input.message], {
     cwd: input.worktree,
     timeoutMs: 60_000,

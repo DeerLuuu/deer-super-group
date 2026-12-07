@@ -52,6 +52,9 @@ describe("GitReadService with a real repository", () => {
     const infoValue = info.value!;
     expect(infoValue.branch).toBe("feature");
     expect(infoValue.headSha).toHaveLength(40);
+    // feature 比 main 多 1 个提交，且没有落后：ahead/behind 必须用对称差计算。
+    expect(infoValue.ahead).toBe(1);
+    expect(infoValue.behind).toBe(0);
 
     const refs = await reader.refs();
     expect(refs.ok).toBe(true);
@@ -87,5 +90,88 @@ describe("GitReadService with a real repository", () => {
     const diff = await reader.diff({ scope: "commit", sha: infoValue.headSha! });
     expect(diff.ok).toBe(true);
     if (diff.ok) expect(diff.value!.files[0].hunks.length).toBeGreaterThan(0);
+  }, 30_000);
+
+  it("lists a staged-and-modified file in both staged and unstaged sections", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "git-mm-status-"));
+    dirs.push(dir);
+    git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "user.email", "read@example.com"]);
+    git(dir, ["config", "user.name", "Read"]);
+    writeFileSync(path.join(dir, "a.txt"), "one\n");
+    git(dir, ["add", "a.txt"]);
+    git(dir, ["commit", "-m", "first"]);
+    writeFileSync(path.join(dir, "a.txt"), "one\ntwo\n");
+    git(dir, ["add", "a.txt"]);
+    // 已暂存后又改一次 → porcelain 为 MM。
+    writeFileSync(path.join(dir, "a.txt"), "one\ntwo\nthree\n");
+
+    const repo = await detectRepo(dir);
+    expect(repo.ok).toBe(true);
+    ensureHooksDir(repo);
+    const reader = new GitReadService(repo as never, new GitExec(runtimeHooksPath(repo)!));
+    const status = await reader.status();
+    expect(status.ok).toBe(true);
+    if (status.ok) {
+      expect(status.value!.staged.map((file) => file.path)).toContain("a.txt");
+      expect(status.value!.unstaged.map((file) => file.path)).toContain("a.txt");
+    }
+  }, 30_000);
+
+  it("keeps non-ASCII diff paths readable instead of reporting unknown", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "git-unicode-diff-"));
+    dirs.push(dir);
+    git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "user.email", "read@example.com"]);
+    git(dir, ["config", "user.name", "Read"]);
+    const unicodeFile = "规则.md";
+    writeFileSync(path.join(dir, unicodeFile), "一\n");
+    git(dir, ["add", unicodeFile]);
+    git(dir, ["commit", "-m", "unicode"]);
+    writeFileSync(path.join(dir, unicodeFile), "一\n二\n");
+
+    const repo = await detectRepo(dir);
+    expect(repo.ok).toBe(true);
+    ensureHooksDir(repo);
+    const reader = new GitReadService(repo as never, new GitExec(runtimeHooksPath(repo)!));
+    const diff = await reader.diff({ scope: "working" });
+    expect(diff.ok).toBe(true);
+    if (diff.ok) {
+      expect(diff.value!.files.map((file) => file.path)).toContain(unicodeFile);
+      expect(diff.value!.files.map((file) => file.path)).not.toContain("unknown");
+    }
+  }, 30_000);
+
+  it("reports zero ahead/behind when the branch is synced with the base branch", async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), "git-ahead-behind-"));
+    dirs.push(dir);
+    git(dir, ["init", "-b", "main"]);
+    git(dir, ["config", "user.email", "read@example.com"]);
+    git(dir, ["config", "user.name", "Read"]);
+    writeFileSync(path.join(dir, "a.txt"), "one\n");
+    git(dir, ["add", "a.txt"]);
+    git(dir, ["commit", "-m", "first"]);
+
+    const repo = await detectRepo(dir);
+    expect(repo.ok).toBe(true);
+    ensureHooksDir(repo);
+    const reader = new GitReadService(repo as never, new GitExec(runtimeHooksPath(repo)!));
+
+    git(dir, ["checkout", "-b", "feature"]);
+    writeFileSync(path.join(dir, "b.txt"), "two\n");
+    git(dir, ["add", "b.txt"]);
+    git(dir, ["commit", "-m", "second"]);
+    const diverged = await reader.repoInfo();
+    expect(diverged.ok && diverged.value!.ahead).toBe(1);
+    expect(diverged.ok && diverged.value!.behind).toBe(0);
+
+    // 回到已同步的 main：旧实现会显示 ↑2（HEAD 全部提交），behind 恒 0。
+    git(dir, ["checkout", "main"]);
+    const synced = await reader.repoInfo();
+    expect(synced.ok).toBe(true);
+    if (synced.ok) {
+      expect(synced.value!.ahead).toBe(0);
+      expect(synced.value!.behind).toBe(0);
+    }
   }, 30_000);
 });

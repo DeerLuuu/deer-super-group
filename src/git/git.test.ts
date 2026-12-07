@@ -1312,6 +1312,18 @@ describe("t128 repair — AC-GIT-02..13", () => {
     expect(validateGitArgs(["check-ref-format", "--branch", branch]).ok).toBe(true);
   });
 
+  it("AC-GIT-03b CommitGuard scans the old path of a staged rename", async () => {
+    const dir = initRepo();
+    writeFileSync(path.join(dir, ".env"), "SECRET_VALUE=super-secret\n");
+    git(dir, ["add", "-f", ".env"]);
+    git(dir, ["commit", "-m", "track env"]);
+    git(dir, ["mv", ".env", "app.txt"]);
+    const guard = new CommitGuard(new GitExec(hooksFor(dir)));
+    const result = await guard.scan(dir);
+    expect(result.ok).toBe(false);
+    expect(result.reason).toContain(".env");
+  });
+
   it("AC-GIT-03 CommitGuard blocks env/private-key/large files without leaking content", async () => {
     const dir = tempDir();
     writeFileSync(path.join(dir, ".env"), "SECRET_VALUE=super-secret\n");
@@ -1585,6 +1597,40 @@ describe("t128 repair — AC-MQ-01..14", () => {
     await queue.approve(taskId);
     await queue.mergeStart(taskId);
     expect(gitStore.getQueueItem(item.id)?.state).toBe("ready");
+  });
+
+  it("AC-MQ-02c mergeStart works without an approval click when requireApproval=false", async () => {
+    const { dir, store, workspaceId, taskId, gitStore, repo, provider } = queueFixture();
+    const settings: GitSettings = { ...gitStore.getConfig(workspaceId), requireApproval: false, autoMerge: false };
+    const queue = new MergeQueue({
+      store, gitStore, checks: new ChecksRunner(),
+      contextFor: async () => ({ repo, git: new GitExec(hooksFor(dir)), provider, settings }),
+      createConflictTask: async () => ({ taskId: "c", created: true }),
+    });
+    const item = await queue.enqueue(taskId);
+    const ready = await queue.process(workspaceId, item.id);
+    expect(ready.state).toBe("ready");
+    // 未调用 approve()：requireApproval=false 时 mergeStart 不得因“approval is stale”失败。
+    await expect(queue.mergeStart(taskId)).resolves.toMatchObject({ state: "ready" });
+  });
+
+  it("AC-MQ-14b a new head returns to waiting_checks when approval is not required", async () => {
+    const { dir, store, workspaceId, taskId, gitStore, repo, provider } = queueFixture();
+    const settings: GitSettings = { ...gitStore.getConfig(workspaceId), requireApproval: false, autoMerge: true };
+    const queue = new MergeQueue({
+      store, gitStore, checks: new ChecksRunner(),
+      contextFor: async () => ({ repo, git: new GitExec(hooksFor(dir)), provider, settings }),
+      createConflictTask: async () => ({ taskId: "c", created: true }),
+    });
+    const item = await queue.enqueue(taskId);
+    provider.refresh = async () => ({
+      provider: "github", number: 7, url: null, state: "open",
+      headSha: "new-head", baseBranch: "main", mergeable: "mergeable",
+      checks: [], review: "approved", mergedCommitSha: null, updatedAt: new Date().toISOString(),
+    });
+    const reset = await queue.process(workspaceId, item.id);
+    expect(reset.state).toBe("waiting_checks");
+    expect(reset.headSha).toBe("new-head");
   });
 
   it("AC-MQ-03/04/14 checks fail and head reset clear approval/waiver", async () => {

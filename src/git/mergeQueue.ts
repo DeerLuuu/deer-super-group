@@ -170,7 +170,15 @@ export class MergeQueue {
   async mergeStart(taskId: string): Promise<MergeQueueItem> {
     const item = this.deps.gitStore.getQueueForTask(taskId);
     if (!item) throw new Error("task is not in the merge queue");
-    if (item.approvedHeadSha !== item.headSha) throw new Error("merge approval is stale for current head");
+    // requireApproval=false 时不存在“批准”这一步；processItem 也会按同一设置放行。
+    // 优先使用与 processItem 相同的 context.settings（生产由 GitStore 派生），
+    // 便于依赖注入/测试覆盖；context 不可用时回退到持久化配置。
+    const context = await this.deps.contextFor(item.workspaceId).catch(() => null);
+    const requireApproval =
+      context?.settings.requireApproval ?? this.deps.gitStore.getConfig(item.workspaceId).requireApproval;
+    if (requireApproval && item.approvedHeadSha !== item.headSha) {
+      throw new Error("merge approval is stale for current head");
+    }
     this.deps.gitStore.updateQueue(item.id, { state: "ready" });
     return this.process(item.workspaceId, item.id);
   }
@@ -268,9 +276,10 @@ export class MergeQueue {
     }
 
     if (item.headSha && pr.headSha && pr.headSha !== item.headSha) {
-      // A new head invalidates approval and waivers; require a new review.
+      // A new head invalidates approval and waivers. 只有 requireApproval 时才回到
+      // waiting_review；否则应回 waiting_checks，避免 UI 永远停在“等待评审”。
       this.deps.gitStore.updateQueue(item.id, {
-        state: "waiting_review",
+        state: context.settings.requireApproval ? "waiting_review" : "waiting_checks",
         headSha: pr.headSha,
         approvedHeadSha: null,
         checksWaived: false,

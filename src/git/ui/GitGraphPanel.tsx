@@ -59,6 +59,14 @@ function statusLabel(file: GitWorkingFile): string {
   return file.status || "?";
 }
 
+/** 与服务端 readService.GRAPH_TOTAL 对齐：offset + limit 不能超过 2000。 */
+export const GRAPH_TOTAL_LIMIT = 2000;
+export const GRAPH_PAGE_SIZE = 500;
+
+export function graphPageLimit(nextOffset: number): number {
+  return Math.max(1, Math.min(GRAPH_PAGE_SIZE, GRAPH_TOTAL_LIMIT - nextOffset));
+}
+
 export default function GitGraphPanel({
   workspaceId,
   initialSha,
@@ -286,9 +294,14 @@ export default function GitGraphPanel({
 
   const loadMore = async () => {
     if (!api || !graph || graph.nextOffset == null || busy) return;
+    if (graph.nextOffset >= GRAPH_TOTAL_LIMIT) return;
     setBusy(true);
     try {
-      const next = unwrap(await api.gitGraph(workspaceId, { limit: 500, offset: graph.nextOffset, ...(refFilter ? { ref: refFilter } : {}) }));
+      const next = unwrap(await api.gitGraph(workspaceId, {
+        limit: graphPageLimit(graph.nextOffset),
+        offset: graph.nextOffset,
+        ...(refFilter ? { ref: refFilter } : {}),
+      }));
       const combined = [...graph.commits, ...next.commits];
       const rows = layoutGraph({ commits: combined, maxLanes: 16 });
       const laid = combined.map((commit, index) => ({
