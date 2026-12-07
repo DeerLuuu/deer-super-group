@@ -152,7 +152,10 @@ function createWindow(): void {
 
   const persist = () => {
     if (!win || win.isDestroyed()) return;
-    const normal = win.isMaximized() ? win.getNormalBounds() : win.getBounds();
+    // 全屏时 getBounds() 是显示器尺寸；必须用 getNormalBounds()，否则下次
+    // 启动会把全屏尺寸写进 window-state 并可能被判定为越界。
+    const normal =
+      win.isMaximized() || win.isFullScreen() ? win.getNormalBounds() : win.getBounds();
     writeWindowState(
       stateFile,
       windowStateForPersist(normal, win.isMaximized()),
@@ -173,7 +176,34 @@ function createWindow(): void {
   win.on("minimize", schedule);
   win.on("close", persist);
 
+  // 外部链接只交给系统浏览器；禁止 window.open 创建不受主窗口管理的
+  // 远程 BrowserWindow（否则关闭主窗口后应用/后台任务仍驻留）。
+  win.webContents.setWindowOpenHandler(({ url }) => {
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        void shell.openExternal(parsed.toString());
+      }
+    } catch {
+      /* ignore malformed URL */
+    }
+    return { action: "deny" };
+  });
   const devUrl = process.env.VITE_DEV_SERVER_URL;
+  // 主框架只允许应用自身 origin（dev server / 本地文件）；远程导航一律拦下。
+  win.webContents.on("will-navigate", (event, url) => {
+    const allowed = devUrl ? url.startsWith(devUrl) : url.startsWith("file://");
+    if (allowed) return;
+    event.preventDefault();
+    try {
+      const parsed = new URL(url);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        void shell.openExternal(parsed.toString());
+      }
+    } catch {
+      /* ignore malformed URL */
+    }
+  });
   if (devUrl) {
     void win.loadURL(devUrl);
   } else {
@@ -784,16 +814,31 @@ app.whenReady().then(() => {
   app.on("activate", () => {
     if (BrowserWindow.getAllWindows().length === 0) createWindow();
   });
+}).catch((error: unknown) => {
+  // DB 损坏/迁移失败时不能让进程“无窗口驻留”：明确报错并退出。
+  console.error("failed to start DeerSuperGroup", error);
+  try {
+    dialog.showErrorBox(
+      "启动失败",
+      error instanceof Error ? error.message : String(error),
+    );
+  } catch {
+    /* dialog may be unavailable before ready */
+  }
+  app.exit(1);
 });
 
 app.on("window-all-closed", () => {
   if (process.platform !== "darwin") app.quit();
 });
 
-let quitGuard = false;
-app.on("before-quit", (event) => {
-  if (quitGuard) return;
-  quitGuard = true;
+// 清理必须放在 will-quit：before-quit 会在窗口 beforeunload 之前触发，
+// 若设置页有未保存草稿取消退出，service 已被 close() 而窗口仍活着，
+// 整个应用会变成“数据库已关闭”的半死状态。will-quit 只在窗口全部关闭后触发。
+let quitCleanedUp = false;
+app.on("will-quit", (event) => {
+  if (quitCleanedUp) return;
+  quitCleanedUp = true;
   service?.close();
   if (!consoleManager) return;
   event.preventDefault();

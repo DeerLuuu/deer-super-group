@@ -67,18 +67,13 @@ type InternalSession = {
 };
 
 const ACTIVE_STATUSES = new Set<ConsoleStatus>(["starting", "running", "stopping"]);
-const ELEVATION_PATTERNS: Array<[RegExp, string]> = [
-  [/\bsudo\b/i, "sudo"],
-  [/\brunas\b/i, "runas"],
-  [/\bgsudo\b/i, "gsudo"],
-  [/\bpkexec\b/i, "pkexec"],
-  [/Start-Process\b[\s\S]*?-Verb\s+RunAs/i, "Start-Process -Verb RunAs"],
-];
+/** 只匹配每个命令段的第一个可执行 token，避免 `echo sudo`/`--grep sudo` 误判。 */
+const ELEVATION_COMMAND = /^(?:sudo|runas|gsudo|pkexec)(?:\.exe)?$/i;
 const DANGER_PATTERNS: Array<[RegExp, string]> = [
   [/\brm\s+-[a-z]*r[a-z]*f[a-z]*\b|\brm\s+-[a-z]*f[a-z]*r[a-z]*\b/i, "递归删除"],
   [/\brm\s+-rf?\s+(?:\/|~|\*|\.(?:\s|$))/i, "删除根/当前目录"],
   [/\bdel\s+\/s\s+\/q\b|\brd\s+\/s\s+\/q\b|\brmdir\s+\/s\s+\/q\b/i, "递归删除"],
-  [/(?:^|[\s;&|])format(?:\s|$)/i, "format"],
+  [/(?:^|[\n;&|])\s*(?:"[^"]*[\\/])?format(?:\.exe|\.com)?(?=["'\s]|$)/i, "format"],
   [/\bdiskpart\b/i, "diskpart"],
   [/\bmkfs(?:\.\w+)?\b/i, "mkfs"],
   [/\bshutdown\b|\brestart-computer\b/i, "关机/重启"],
@@ -126,8 +121,15 @@ export function buildConsoleEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.P
 }
 
 export function consoleElevationReason(command: string): string | null {
-  for (const [pattern, reason] of ELEVATION_PATTERNS) {
-    if (pattern.test(command)) return reason;
+  if (/Start-Process\b[\s\S]*?-Verb\s+RunAs/i.test(command)) {
+    return "Start-Process -Verb RunAs";
+  }
+  for (const segment of command.split(/[\n;&|]+/)) {
+    const match = segment.trim().match(/^(?:"([^"]+)"|'([^']+)'|(\S+))/);
+    const executable = (match?.[1] ?? match?.[2] ?? match?.[3] ?? "")
+      .replace(/^.*[\\/]/, "")
+      .toLowerCase();
+    if (ELEVATION_COMMAND.test(executable)) return executable;
   }
   return null;
 }
@@ -548,6 +550,9 @@ export class ConsoleManager {
         env: buildConsoleEnv(),
         shell: false,
         windowsHide: true,
+        // cmd.exe 已经收到逐字命令；不能让 libuv 再按 MSVC 规则转义引号，
+        // 否则 `node -e "console.log(42)"` 会变成 `\"...\"` 并静默输出错误。
+        windowsVerbatimArguments: platform === "win32",
         detached: platform !== "win32",
         stdio: ["pipe", "pipe", "pipe"],
       });
@@ -650,10 +655,13 @@ export class ConsoleManager {
     if (!child && !pid) return;
     try {
       if (this.options.platform === "win32") {
-        if (force && pid) {
+        // Windows 的 child.kill() 只终止直接子进程 cmd.exe，其子进程（pnpm dev /
+        // node server.js）会变成孤儿；而且 shell 退出后 scheduleForceKill 会被
+        // finalize 取消，taskkill 永远不执行。停止/退出必须直接杀进程树。
+        if (pid) {
           this.options.execFile("taskkill", ["/PID", String(pid), "/T", "/F"], () => {});
         } else {
-          child?.kill();
+          child?.kill(force ? "SIGKILL" : "SIGTERM");
         }
       } else if (pid) {
         try {
