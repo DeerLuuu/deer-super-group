@@ -72,9 +72,13 @@ function parseFiles(output: string): GitWorkingFile[] {
       files.push({
         path: filePath,
         oldPath: otherPath ?? filePath,
-        status: xy.trim() || "R",
+        status: xy[0],
         staged: true,
       });
+      // R<?>：rename 已暂存，但工作区还有新修改；未暂存侧也要可见。
+      if (xy[1] !== " ") {
+        files.push({ path: filePath, status: xy[1], staged: false });
+      }
       continue;
     }
     if (filePath.startsWith('"') && filePath.endsWith('"')) {
@@ -96,6 +100,11 @@ function parseFiles(output: string): GitWorkingFile[] {
       else if (file.staged) file.status = xy[0];
     }
     files.push(file);
+    // MM/AM/MD 等：同一路径同时有已暂存与工作区改动，需要两条记录，
+    // 否则未暂存侧被 staged=true 过滤掉，用户看不到/无法暂存这部分改动。
+    if (xy !== "??" && xy[0] !== " " && xy[1] !== " " && !xy.includes("U")) {
+      files.push({ path: filePath, status: xy[1], staged: false });
+    }
   }
   return files;
 }
@@ -202,8 +211,13 @@ export class GitReadService {
     this.root = repo.root;
   }
 
-  private async run(args: string[], timeoutMs = 20_000, maxBuffer = 8 * 1024 * 1024): Promise<{ stdout: string; stderr: string; code: number }> {
-    return this.git.run(args, { cwd: this.root, timeoutMs, maxBuffer });
+  private async run(
+    args: string[],
+    timeoutMs = 20_000,
+    maxBuffer = 8 * 1024 * 1024,
+    env?: Record<string, string>,
+  ): Promise<{ stdout: string; stderr: string; code: number }> {
+    return this.git.run(args, { cwd: this.root, timeoutMs, maxBuffer, env });
   }
 
   async repoInfo(): Promise<GitResult<GitReadRepo>> {
@@ -237,7 +251,13 @@ export class GitReadService {
     let ahead = 0;
     let behind = 0;
     if (branch) {
-      const count = await this.run(["rev-list", "--left-right", "--count", this.repo.baseBranch, "HEAD"], 10_000, 1024 * 1024);
+      // 必须用对称差 `base...HEAD`：`rev-list --left-right --count base HEAD`
+      // 会把两边都可到达的提交计进右侧，导致“已同步”分支也显示 ↑N、behind 恒 0。
+      const count = await this.run(
+        ["rev-list", "--left-right", "--count", `${this.repo.baseBranch}...HEAD`],
+        10_000,
+        1024 * 1024,
+      );
       if (count.code === 0) {
         const [left, right] = count.stdout.trim().split(/\s+/).map(Number);
         ahead = Number.isFinite(right) ? right : 0;
@@ -518,7 +538,13 @@ export class GitReadService {
       if (noIndex) args.push("--", "/dev/null", params.path);
       else args.push("--", params.path);
     }
-    const output = await this.run(args, 15_000, 8 * 1024 * 1024);
+    // Git 默认 core.quotePath=true，会把中文路径写成 `"a/\350\247..."`，
+    // parseDiff 只能得到 "unknown"。仅对本次 diff 关闭 C 引用，输出原始 UTF-8 路径。
+    const output = await this.run(args, 15_000, 8 * 1024 * 1024, {
+      GIT_CONFIG_COUNT: "1",
+      GIT_CONFIG_KEY_0: "core.quotePath",
+      GIT_CONFIG_VALUE_0: "false",
+    });
     // t485：maxBuffer 失败必须先于 noIndex(code=1=有差异) 的成功语义判定——
     // 否则未跟踪超大文件的 --no-index diff 会被误判成功并返回空 diff。
     if (/maxBuffer|ERR_CHILD_PROCESS_STDIO_MAXBUFFER|stdout maxBuffer/i.test(output.stderr)) {

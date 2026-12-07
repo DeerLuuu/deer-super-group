@@ -43,6 +43,16 @@ function isSafeRef(value: string): boolean {
   );
 }
 
+/**
+ * rev-list 的对称差写法 `<base>...HEAD`：内部含 ".."，不能直接过 isSafeRef，
+ * 但两侧必须各自是合法 ref，避免把任意 git 参数注入 rev-list。
+ */
+function isSafeRevRange(value: string): boolean {
+  if (isSafeRef(value)) return true;
+  const parts = value.split("...");
+  return parts.length === 2 && parts.every((part) => isSafeRef(part));
+}
+
 function isSafePath(value: string): boolean {
   return (
     typeof value === "string" &&
@@ -223,7 +233,12 @@ export function validateGitArgs(
     return { ok: false, reason: "for-each-ref shape" };
   }
   if (command === "rev-list") {
-    if (rest[0] === "--left-right" && rest[1] === "--count" && rest.length === 4 && isSafeRef(rest[2]) && isSafeRef(rest[3])) {
+    if (
+      rest[0] === "--left-right" &&
+      rest[1] === "--count" &&
+      (rest.length === 3 || rest.length === 4) &&
+      rest.slice(2).every((item) => isSafeRevRange(item))
+    ) {
       return { ok: true, args: argv };
     }
     return { ok: false, reason: "rev-list shape" };
